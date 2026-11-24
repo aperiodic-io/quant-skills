@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.venv/
+plugins/*/evals/results/
+evals/results/
