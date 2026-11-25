@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Point-in-time as-of join: attach to each left row the latest right row that was KNOWN by then.
+
+Backward only. Each side is joined on the moment its values became known:
+- a bar table (pass its --*-interval) is known at time + interval (bars are stamped by their open);
+- an event table (trades, quotes, funding updates) is known at its receipt time if it has one
+  (ts_recv / local_timestamp), else at its event time.
+
+    python3 asof_join.py --left bars_5m.parquet --left-interval 5m \
+        --right funding_1h.parquet --right-interval 1h --out bars_with_funding.parquet
+    python3 asof_join.py --left bars_5m.parquet --left-interval 5m \
+        --right funding_updates.parquet --latency 250ms --tolerance 8h --out joined.parquet
+
+Library use: `from asof_join import asof_join, known_at`.
+"""
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+import qsio
+
+EVENT_TIME = ["ts_recv", "local_timestamp", "ts_event", "exchange_timestamp", "time", "ts"]
+
+
+def known_at(df: pd.DataFrame, interval: str | None = None, time_col: str | None = None) -> pd.Series:
+    """When each row became known. Bars: time + interval. Events: receipt time if present."""
+    if interval:
+        c = time_col or ("time" if "time" in df.columns else "ts")
+        return pd.to_datetime(df[c], utc=True) + qsio.interval_timedelta(interval)
+    c = time_col or next((x for x in EVENT_TIME if x in df.columns), None)
+    if c is None:
+        raise ValueError(f"no time column among {EVENT_TIME}; pass time_col")
+    return pd.to_datetime(df[c], utc=True)
+
+
+def _utc_index(s) -> pd.DatetimeIndex:
+    return pd.DatetimeIndex(pd.to_datetime(s, utc=True)).as_unit("ns")
+
+
+def asof_join(left: pd.DataFrame, right: pd.DataFrame, *, left_known: pd.Series, right_known: pd.Series,
+              by: str | None = None, latency: str = "0s", tolerance: str | None = None,
+              allow_exact_matches: bool = True, suffix: str = "_r") -> pd.DataFrame:
+    """For each left row, the latest right row with right_known <= left_known - latency.
+
+    Adds `right_known_at` and `asof_age` (left_known - right_known). Left row order is kept. Never
+    looks forward, never 'nearest'. Rows with nothing known yet (or older than tolerance) get NaN.
+    """
+    lat = pd.Timedelta(latency)
+    L = left.copy()
+    L["_key"] = _utc_index(left_known) - lat  # an Index assigns by position, not by label
+    L["_order"] = range(len(L))
+    R = right.copy()
+    R["right_known_at"] = _utc_index(right_known)
+    R = R.rename(columns={c: f"{c}{suffix}" for c in R.columns
+                          if c in L.columns and c not in (by, "right_known_at")})
+    R["_key"] = R["right_known_at"]
+    out = pd.merge_asof(L.sort_values("_key"), R.sort_values("_key"), on="_key", by=by,
+                        direction="backward", allow_exact_matches=allow_exact_matches,
+                        tolerance=pd.Timedelta(tolerance) if tolerance else None)
+    out = out.sort_values("_order").drop(columns=["_order"])
+    out["asof_age"] = out["_key"] + lat - out["right_known_at"]
+    ok = out["right_known_at"].isna() | (out["right_known_at"] <= out["_key"])
+    if not ok.all():  # cannot happen with direction="backward"; kept as a guard
+        raise AssertionError("a right row known after its left row was attached")
+    return out.drop(columns=["_key"]).reset_index(drop=True)
+
+
+def _read(path: str) -> pd.DataFrame:
+    p = Path(path)
+    if not p.exists():
+        raise SystemExit(f"{p} does not exist")
+    return pd.read_parquet(p) if p.suffix == ".parquet" else pd.read_csv(p)
+
+
+def main(argv=None) -> int:
+    a = argparse.ArgumentParser(description="Point-in-time as-of join (backward only).")
+    a.add_argument("--left", required=True, help="the table you make decisions on (e.g. 5m bars)")
+    a.add_argument("--right", required=True, help="the table to attach (funding, OI, quotes, ...)")
+    a.add_argument("--left-interval", help="left is bars of this interval (known at time + interval)")
+    a.add_argument("--right-interval", help="right is bars of this interval")
+    a.add_argument("--left-time", help="left time column (default: time for bars, else receipt/event time)")
+    a.add_argument("--right-time", help="right time column (default: time for bars, else ts_recv, then ts_event)")
+    a.add_argument("--by", help="join within groups, e.g. symbol")
+    a.add_argument("--latency", default="0s", help="your delay between knowing and acting, e.g. 250ms")
+    a.add_argument("--tolerance", help="drop matches older than this, e.g. 8h")
+    a.add_argument("--no-exact", action="store_true", help="a right row known exactly at the left time does not count")
+    a.add_argument("--out", required=True)
+    x = a.parse_args(argv)
+    left, right = _read(x.left), _read(x.right)
+    lk = known_at(left, x.left_interval, x.left_time)
+    rk = known_at(right, x.right_interval, x.right_time)
+    out = asof_join(left, right, left_known=lk, right_known=rk, by=x.by, latency=x.latency,
+                    tolerance=x.tolerance, allow_exact_matches=not x.no_exact)
+    (out.to_parquet if x.out.endswith(".parquet") else out.to_csv)(x.out, index=False)
+    matched = out["right_known_at"].notna()
+    age = out.loc[matched, "asof_age"]
+    print(f"Joined {len(out)} left rows: {int(matched.sum())} matched, {int((~matched).sum())} with nothing "
+          f"known yet{' or older than ' + x.tolerance if x.tolerance else ''}.\n"
+          f"Left known at {'time + ' + x.left_interval if x.left_interval else 'its event time'}; right known at "
+          f"{'time + ' + x.right_interval if x.right_interval else 'its receipt/event time'}; latency {x.latency}.\n"
+          f"Age of the attached value: median {age.median()}, max {age.max()}. No right row known after its "
+          f"left row's decision time was attached (checked). Wrote {x.out}.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

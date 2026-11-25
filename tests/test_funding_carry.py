@@ -1,0 +1,248 @@
+"""Known-answer tests for funding-carry (settled_funding.py, carry.py).
+
+Offline tests use synthetic settlements and estimate paths with planted answers. Network tests
+fetch Aperiodic's free samples (no key) and Binance's public funding archive (data.binance.vision)
+and reproduce the numbers quoted in SKILL.md. Run them with `pytest -m network -s`.
+"""
+from __future__ import annotations
+
+import io
+import urllib.request
+import zipfile
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import carry
+import settled_funding as sf
+
+ARCHIVE = "https://data.binance.vision/data/futures/um/monthly/fundingRate/{s}/{s}-fundingRate-{m}.zip"
+
+
+def _write_api_csv(path, times, rates):
+    """Binance /fapi/v1/fundingRate shape: fundingTime in ms, fundingRate; no interval column."""
+    pd.DataFrame({"fundingTime": (pd.DatetimeIndex(times).asi8 // 10**6) + 3,  # ms jitter, as Binance
+                  "fundingRate": rates}).to_csv(path, index=False)
+
+
+def _mixed_schedule():
+    """9 settlements at 8h, then 6 at 4h, then 24 at 1h: what Binance does after a capped settlement."""
+    t0 = pd.Timestamp("2026-03-01 00:00", tz="UTC")
+    times, ints = [], []
+    t = t0
+    for h, k in ((8, 9), (4, 6), (1, 24)):
+        for _ in range(k):
+            t = t + pd.Timedelta(hours=h)
+            times.append(t)
+            ints.append(h)
+    return pd.DatetimeIndex(times), np.array(ints, float)
+
+
+def test_mixed_intervals_annualise_per_hour(tmp_path):
+    times, ints = _mixed_schedule()
+    r_hour = 0.0000125                      # the same 0.00125% an hour throughout
+    rates = r_hour * ints                   # so an 8h settlement pays 8x a 1h one
+    f = tmp_path / "api.csv"
+    _write_api_csv(f, times, rates)
+    df, notes = carry.load_settlements(str(f), "binance")
+    assert df["interval_h"].tolist() == ints.tolist()       # inferred from the gaps
+    _, res = carry.ledger(df, "short", notional=100_000)
+    print("mixed 8h/4h/1h: APR", res["apr_simple"], "naive x3x365", res["naive_x3x365_apr"])
+    assert res["apr_simple"] == pytest.approx(r_hour * 8760, abs=1e-12)       # 10.95%
+    assert res["hours_covered"] == pytest.approx(ints.sum())
+    assert abs(res["naive_x3x365_apr"] - res["apr_simple"]) > 0.05             # x3x365 is far off
+
+
+def test_sign_and_long_short_mirror(tmp_path):
+    times = pd.date_range("2026-01-01 08:00", periods=30, freq="8h", tz="UTC")
+    rates = np.random.default_rng(1).normal(0.0001, 0.0002, 30)
+    df = pd.DataFrame({"settle_ts": times, "rate": rates, "interval_h": 8.0})
+    lo, rl = carry.ledger(df, "long", notional=50_000)
+    sh, rs = carry.ledger(df, "short", notional=50_000)
+    assert np.allclose(lo["payment"] + sh["payment"], 0.0, atol=1e-12)
+    pos = df["rate"] > 0
+    assert (sh.loc[pos, "payment"] > 0).all() and (lo.loc[pos, "payment"] < 0).all()  # longs pay shorts
+    assert rl["apr_simple"] == pytest.approx(-rs["apr_simple"], abs=1e-15)
+
+
+def test_hyperliquid_hourly_equals_binance_8h_on_same_premium():
+    """Hyperliquid pays 1/8 of an 8h rate every hour; Binance pays the 8h rate every 8h."""
+    rng = np.random.default_rng(7)
+    rate8 = rng.normal(0.0001, 0.00005, 90)                        # 90 eight-hour periods
+    t8 = pd.date_range("2026-07-01 08:00", periods=90, freq="8h", tz="UTC")
+    t1 = pd.date_range("2026-07-01 01:00", periods=720, freq="1h", tz="UTC")
+    bn = pd.DataFrame({"settle_ts": t8, "rate": rate8, "interval_h": 8.0})
+    hl = pd.DataFrame({"settle_ts": t1, "rate": np.repeat(rate8 / 8, 8), "interval_h": 1.0})
+    a = carry.ledger(bn, "short", notional=1.0)[1]["apr_simple"]
+    b = carry.ledger(hl, "short", notional=1.0)[1]["apr_simple"]
+    print("same premium path: Binance 8h APR", a, "Hyperliquid 1h APR", b)
+    assert a == pytest.approx(b, abs=1e-12)
+    q = {r["name"]: r for r in carry.quote(["hyperliquid=0.0013%@1", "binance=0.01%@8"])}
+    print("quotes per 8h:", q["hyperliquid"]["per_8h"], q["binance"]["per_8h"])
+    assert q["hyperliquid"]["per_8h"] == pytest.approx(0.000104)          # 0.0104% per 8h
+    assert q["binance"]["apr_simple"] == pytest.approx(0.1095)           # 10.95% a year
+    base = carry.quote(["hyperliquid_baseline=0.0000125@1"])[0]
+    print("Hyperliquid interest-only hour 0.0000125 per 8h:", base["per_8h"])
+    assert base["per_8h"] == pytest.approx(0.0001)                       # = Binance's 0.01% per 8h
+
+
+def _estimate_bars():
+    """5m running estimate: it drifts during each 8h interval and resets after the settlement."""
+    bars = pd.DataFrame({"time": pd.date_range("2026-02-01", periods=3 * 96, freq="5min", tz="UTC")})
+    k = np.arange(len(bars))
+    pos_in_interval = k % 96                                         # 96 bars per 8h
+    period = k // 96
+    bars["funding_rate"] = 0.00002 * period + 0.000001 * pos_in_interval
+    bars["funding_rate_update_frequency"] = 1 / 60
+    return bars
+
+
+def test_settled_is_the_bar_that_ends_at_the_settlement():
+    bars = _estimate_bars()
+    sched = sf.fixed_schedule(bars["time"].iloc[0], bars["time"].iloc[-1] + pd.Timedelta("5min"), 8)
+    m = sf.rebuild(bars, sched, pd.Timedelta("5min"), updates_col="funding_rate_update_frequency")
+    ok = m[m["status"] == "ok"]
+    # planted: the estimate at the last bar of period p is 0.00002 p + 0.000095
+    expected = [0.00002 * p + 0.000095 for p in range(len(ok))]
+    assert m["status"].tolist() == ["missing", "ok", "ok"]          # 00:00 needs the previous day
+    assert np.allclose(ok["rate"].values, expected, atol=1e-15)
+    assert not np.allclose(ok["rate_labelled"].values, expected, atol=1e-6)   # the wrong bar
+
+
+def test_no_update_and_missing_are_flagged():
+    bars = _estimate_bars()
+    bars.loc[(bars["time"] >= "2026-02-01 08:00") & (bars["time"] < "2026-02-01 16:00"),
+             "funding_rate_update_frequency"] = 0.0
+    sched = sf.fixed_schedule(bars["time"].iloc[0], bars["time"].iloc[-1] + pd.Timedelta("5min"), 8)
+    m = sf.rebuild(bars, sched, pd.Timedelta("5min"), updates_col="funding_rate_update_frequency")
+    assert m.set_index(m["settle_ts"].dt.strftime("%H:%M"))["status"].to_dict() == \
+        {"00:00": "missing", "08:00": "ok", "16:00": "no_update"}
+
+
+def test_basis_trade_parts_add_up():
+    r = carry.basis_trade(qty=2, spot_entry=100_000, spot_exit=104_000, perp_entry=100_080,
+                          perp_exit=104_020, funding_received=350.0, fee_bps=4,
+                          spot_financing_apr=0.05, days=30)
+    assert r["basis_change"] == pytest.approx((80 - 20) * 2)
+    assert r["total"] == pytest.approx(r["check_leg_by_leg"], abs=1e-9)
+    assert r["total"] == pytest.approx(r["funding"] + r["basis_change"] + r["fees"] + r["spot_financing"])
+
+
+def test_ledger_cli_on_api_export(tmp_path, capsys):
+    times = pd.date_range("2026-03-01 04:00", periods=60, freq="4h", tz="UTC")
+    f = tmp_path / "api.csv"
+    _write_api_csv(f, times, np.full(60, -0.0002))
+    assert carry.main(["ledger", "--input", str(f), "--side", "short", "--notional", "1000"]) == 0
+    out = capsys.readouterr().out
+    assert "The short paid 1.2000%" in out and "x 3 x 365" in out
+
+
+# ---------------------------------------------------------------- network (free samples, archive)
+
+def _archive(symbol: str, month: str) -> pd.DataFrame:
+    raw = urllib.request.urlopen(ARCHIVE.format(s=symbol, m=month), timeout=60).read()
+    z = zipfile.ZipFile(io.BytesIO(raw))
+    return pd.read_csv(io.BytesIO(z.read(z.namelist()[0])))
+
+
+@pytest.mark.network
+def test_btc_may_2025_rebuild_matches_binance_archive(tmp_path):
+    import qsio
+    bars = qsio.fetch_aperiodic("funding", sample="btc-5m")
+    hist = tmp_path / "fr.csv"
+    _archive("BTCUSDT", "2025-05").to_csv(hist, index=False)
+    sched, _ = sf.load_venue_history(str(hist), 8)
+    m = sf.rebuild(bars, sched, pd.Timedelta("5min"), updates_col="funding_rate_update_frequency")
+    v = sf.validate(m, 1e-6)
+    s = sf.summarize(m, bars, "funding_rate", "funding_rate_update_frequency")
+    print("BTC May 2025: within 1e-6", v["within_tol"], "of", v["compared"], "max err", v["max_abs_err"],
+          "| labelled bar share", round(v["labelled_bar_share_within_tol"], 3),
+          "| mean settled", s["mean_rate_per_settlement"], "APR", round(s["apr_simple"], 4),
+          "| mean of all estimates APR", round(s["naive_mean_of_all_estimates_apr"], 4),
+          "| archive mean", v["venue_mean_rate"], "| no-update settlements", s["no_update"], "at",
+          m.loc[m["status"] == "no_update", "venue_rate"].tolist())
+    assert v["compared"] == 92 and v["within_tol"] == 91                  # 91 of 92
+    assert v["share_within_tol"] >= 0.95 and v["max_abs_err"] < 2e-6
+    assert round(v["labelled_bar_share_within_tol"], 2) == 0.68          # the wrong bar: 69% at best
+    assert round(s["mean_rate_per_settlement"] * 100, 4) == 0.0046       # 0.0046% per 8h
+    assert round(s["apr_simple"], 3) == 0.051                             # 5.1% a year
+    assert round(s["naive_mean_of_all_estimates_apr"], 3) == 0.053       # 5.3% from every estimate
+    assert s["no_update"] == 2 and all(m.loc[m["status"] == "no_update", "venue_rate"] == 0.0001)
+
+
+@pytest.mark.network
+def test_nvda_july_2026_zeros_are_real_zeros(tmp_path):
+    import qsio
+    bars = qsio.fetch_aperiodic("funding", sample="nvda-1h")
+    s0 = sf.summarize(sf.rebuild(bars, sf.fixed_schedule(bars["time"].iloc[0],
+                      bars["time"].iloc[-1] + pd.Timedelta("1h"), 8), pd.Timedelta("1h"),
+                      updates_col="funding_rate_update_frequency"),
+                      bars, "funding_rate", "funding_rate_update_frequency")
+    hist = tmp_path / "nvda.csv"
+    arch = _archive("NVDAUSDT", "2026-07")
+    arch.to_csv(hist, index=False)
+    sched, _ = sf.load_venue_history(str(hist), 8)
+    m = sf.rebuild(bars, sched, pd.Timedelta("1h"), updates_col="funding_rate_update_frequency")
+    v = sf.validate(m, 1e-6)
+    print("NVDA July 2026: zero bars", s0["estimate_bars_zero_share"], "no-update bars",
+          round(s0["estimate_bars_no_update_share"], 3), "| archive zero share",
+          round((arch["last_funding_rate"] == 0).mean(), 3), "| rebuilt zeros confirmed",
+          v["zeros_confirmed_by_venue"], "of", v["rebuilt_zeros"], "| within 1e-6", v["within_tol"],
+          "of", v["compared"])
+    assert round(s0["estimate_bars_zero_share"], 2) == 0.75              # 75% of hours read zero
+    assert round(s0["estimate_bars_no_update_share"], 2) == 0.66         # 66% had no update
+    assert round((arch["last_funding_rate"] == 0).mean(), 2) == 0.75     # Binance settled zero 75%
+    assert v["rebuilt_zeros"] == 69 and v["zeros_confirmed_by_venue"] == 69
+
+
+@pytest.mark.network
+def test_trump_march_2026_four_hour_contract(tmp_path):
+    arch = _archive("TRUMPUSDT", "2026-03")
+    f = tmp_path / "api.csv"           # the API shape: no interval column
+    pd.DataFrame({"fundingTime": arch["calc_time"], "fundingRate": arch["last_funding_rate"]}).to_csv(f, index=False)
+    df, _ = carry.load_settlements(str(f), "binance")
+    assert (df["interval_h"] == arch["funding_interval_hours"]).all()     # inferred = archive's 4h
+    _, r = carry.ledger(df, "short", notional=100_000)
+    print("TRUMPUSDT March 2026 short:", r["settlements"], "settlements", r["intervals_h"],
+          "paid", r["side_return_on_notional"], "=", r["payment_total"], "| APR", round(r["apr_simple"], 4),
+          "| naive x3x365", round(r["naive_x3x365_apr"], 4), "| hours", r["hours_covered"],
+          "| share of rates negative", round(1 - r["share_positive_rates"], 2))
+    assert r["settlements"] == 186 and r["hours_covered"] == 744
+    assert round(r["side_return_on_notional"], 4) == -0.0455             # the short paid 4.55%
+    assert round(r["payment_total"]) == -4547
+    assert round(r["apr_simple"], 3) == -0.535                            # -53.5% a year
+    assert round(r["naive_x3x365_apr"], 3) == -0.268                      # x3x365: -26.8%, half
+    assert round(1 - r["share_positive_rates"], 2) == 0.97                # 97% negative: the short paid
+
+
+# ------------------------------------------------- the eval cases' data: their expected outcomes
+
+from pathlib import Path  # noqa: E402
+
+EVALS = Path(__file__).resolve().parents[1] / "plugins" / "quant-crypto-perps" / "evals"
+
+
+def test_eval_trump_export_short_paid():
+    df, _ = carry.load_settlements(str(EVALS / "funding-carry--short-4h-carry" / "data" /
+                                       "TRUMPUSDT_funding_2026-03.csv"), "binance")
+    _, r = carry.ledger(df, "short", notional=100_000)
+    print("eval TRUMP: APR", round(r["apr_simple"], 4), "paid", round(r["payment_total"], 2),
+          "naive", round(r["naive_x3x365_apr"], 4))
+    assert round(r["apr_simple"], 3) == -0.535 and round(r["payment_total"]) == -4547
+
+
+def test_eval_nvda_zeros_confirmed_and_long_paid():
+    d = EVALS / "funding-carry--nvda-zeros" / "data"
+    bars = pd.read_csv(d / "nvda_funding_1h_2026-07.csv", parse_dates=["time"])
+    sched, _ = sf.load_venue_history(str(d / "NVDAUSDT-fundingRate-2026-07.csv"), 8)
+    m = sf.rebuild(bars, sched, pd.Timedelta("1h"), updates_col="funding_rate_update_frequency")
+    v = sf.validate(m, 1e-6)
+    df, _ = carry.load_settlements(str(d / "NVDAUSDT-fundingRate-2026-07.csv"), "binance")
+    _, r = carry.ledger(df, "long", notional=1.0)
+    nz = df.loc[df["rate"] != 0, "rate"].mean() * 1095
+    print("eval NVDA: zeros confirmed", v["zeros_confirmed_by_venue"], "of", v["rebuilt_zeros"],
+          "| long paid", round(-r["side_return_on_notional"], 5), "APR", round(r["apr_simple"], 4),
+          "| zeros dropped", round(nz, 4), "| hourly bars x 8760", round(bars["funding_rate"].mean() * 8760, 3))
+    assert v["zeros_confirmed_by_venue"] == v["rebuilt_zeros"] == 69
+    assert round(r["apr_simple"], 3) == -0.031 and round(nz, 3) == 0.127
