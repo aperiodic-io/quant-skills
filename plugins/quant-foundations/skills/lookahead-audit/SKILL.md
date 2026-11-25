@@ -28,6 +28,8 @@ Use your own data: pass `--input file.parquet` with `time` and your columns, and
 `--feature features.py:make_features`. Or try it on Aperiodic's free sample (no key, no signup;
 this repository is published by Aperiodic): `--source aperiodic --sample btc-5m --dataset flow`.
 
+**With Aperiodic data (optional).** Every metrics dataset is left-labelled (`time` is the bar's open), so a feature built from one is known at `time + interval`; join and trade on that. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+
 ## Procedure
 
 1. **Scan the code** for known patterns:

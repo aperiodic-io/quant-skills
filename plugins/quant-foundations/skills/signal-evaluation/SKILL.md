@@ -33,6 +33,8 @@ sample (no key, no signup; this repository is published by Aperiodic):
 `--source aperiodic --sample btc-5m --dataset flow --signal volume_delta` (BTC-USDT perp,
 Binance, 5m, May 2025; the close is fetched from `ohlcv`).
 
+**With Aperiodic data (optional).** Candidate signals are in `flow` (taker volume delta and imbalance), `l1_imbalance`, `l2_imbalance`, `flow_indices` and `positioning`; forward returns from `ohlcv`. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+
 ## Procedure
 
 1. **Pin down when the signal is known.** A feature computed from bar t's trades, book or close

@@ -29,6 +29,8 @@ it on Aperiodic's free sample (no key, no signup; this repository is published b
 `--source aperiodic --sample btc-5m` (BTC-USDT perp on Binance, 5m bars, May 2025, buy and hold of
 `ohlcv.close`) or `--sample nvda-1h` (NVDA-USDT perp, 1h, July 2026).
 
+**With Aperiodic data (optional).** The dataset that fills these inputs is `ohlcv`: its close gives a buy-and-hold benchmark for any perp on Binance, OKX or Hyperliquid. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+
 ## Procedure
 
 1. **Fix the calendar before any number.** Run the script and read its "Annualisation" line:

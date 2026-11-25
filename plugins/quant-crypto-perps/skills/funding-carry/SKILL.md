@@ -41,6 +41,8 @@ were read, are in `references/venues.md`: read it before any cross-venue compari
 venue's interval, cap, interest or payment price matters, and re-check the links, because venues
 change these rules.
 
+**With Aperiodic data (optional).** The datasets that fill these inputs: `funding` (the running estimate: rebuild settlements with `settled_funding.py`), `derivative_price` (mark, index and last), `basis`, and raw `funding_rate` for every change. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+
 ## Procedure
 
 1. **Get settled rates, not estimates.** If the user has the venue's settled history, use it. If

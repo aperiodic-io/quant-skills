@@ -34,6 +34,8 @@ aperiodic --sample btc-5m` simulates a TWAP buy and a partly filled sell on the 
 perpetual, 5m bars, May 2025, priced from the `l1_price`, `vwap` and `ohlcv` datasets. Aperiodic's
 `vwap` for the 2025-05-01 00:00 bar equals the VWAP of Binance's own aggTrades to 3.1e-15.
 
+**With Aperiodic data (optional).** The datasets that fill these inputs: `l1_price` for the arrival mid, `vtwap` for VWAP and TWAP benchmarks, and `slippage`, `l1_liquidity` and `impact` for the pre-trade estimate. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+
 ## Procedure
 
 1. **Fix the sign once.** s = +1 buy, -1 sell; every cost is s x (paid - benchmark), so positive

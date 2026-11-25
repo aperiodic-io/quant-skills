@@ -40,6 +40,8 @@ is published by Aperiodic): `python scripts/audit_backtest.py --demo` runs the w
 BTC-USDT perp, Binance, 5m, May 2025 (`ohlcv`, `flow`, `l1_liquidity`, `funding`,
 `derivative_price`). `--source aperiodic --sample btc-5m` loads the bars for any script.
 
+**With Aperiodic data (optional).** The datasets that fill these inputs: `ohlcv` for prices, `funding` for settlements (rebuild them with `funding-carry`), `derivative_price` for the mark price a liquidation uses, `l1_liquidity` for the quoted spread and `slippage` for what trades actually paid. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+
 ## Procedure
 
 1. **Get the targets, not the held positions.** In the user's code, take the position series

@@ -34,6 +34,8 @@ datasets for the Binance BTC-USDT perpetual, 5m bars, May 2025. In Aperiodic `fl
 `taker_buy_volume` and `taker_sell_volume` are quote notional (USDT), not BTC: their sum equals
 `ohlcv.volume_notional` to 8.9e-08 on that sample.
 
+**With Aperiodic data (optional).** The datasets that fill these inputs: `flow` (taker buy and sell, in quote currency), `l1_imbalance` and `l2_imbalance` for the book, raw `trades` (taker side given) and raw `quotes` for CKS OFI. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+
 ## Procedure
 
 1. **Name the side convention before computing anything.** Read

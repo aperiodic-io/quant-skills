@@ -31,6 +31,8 @@ btc-5m --target 0.20` reads the `ohlcv` dataset for the Binance BTC-USDT perpetu
 2025 (`--sample nvda-1h` for the NVDA perpetual, 1h, July 2026). Allocation needs several assets,
 so it reads your own panel only.
 
+**With Aperiodic data (optional).** The dataset that fills these inputs is `ohlcv`, for each asset. Several at once need a free account (BTC, ETH, SOL and 10 RWA perps, Q3 2026, hourly to daily) or a plan. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+
 ## Procedure
 
 1. **Annualise on the asset's calendar.** 24/7 assets: 365 days (`qsio.periods_per_year`, 105,120

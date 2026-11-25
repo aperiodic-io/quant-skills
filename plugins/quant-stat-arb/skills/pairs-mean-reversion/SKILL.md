@@ -33,6 +33,8 @@ derivative_price --a last_price --b index_price`, the BTC-USDT perp's last price
 
 The scripts are in this skill's `scripts/` folder.
 
+**With Aperiodic data (optional).** The datasets that fill these inputs: `ohlcv` or `derivative_price` for each leg. Several symbols at once need a free account (BTC, ETH, SOL and 10 RWA perps, Q3 2026, hourly to daily) or a plan. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+
 ## Procedure
 
 1. **Split the sample.** Pick a formation window (estimation) and a later trading window before

@@ -33,6 +33,8 @@ names another time column. Or try it on Aperiodic's free sample (no key, no sign
 repository is published by Aperiodic): `--source aperiodic --sample btc-5m --dataset ohlcv`, or
 `--sample nvda-1h --dataset funding`.
 
+**With Aperiodic data (optional).** Aperiodic's conventions to check against: left-labelled bars, float32 volume and funding columns, OKX raw trade sizes in contracts, and `funding_rate_update_frequency` of 0 when the rate did not change in a bar. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+
 ## Procedure
 
 1. **Check the file** before anything else:
