@@ -21,8 +21,16 @@ venue as they are today (funding intervals that change, which price funding is p
 dataset's columns actually mean (a bar stamped 00:00 is only known at 00:05), and scripts that give
 the exact number every time instead of a fresh derivation.
 
-<!-- demo.gif goes here: "check this backtest" on the free sample; the agent loads backtest-audit,
-     moves fills to the next bar, adds fees and funding, and prints the break-even cost. -->
+<p align="center">
+  <img src="docs/media/backtest-audit.gif" width="820"
+       alt="A terminal runs audit_backtest.py --demo. It loads five Aperiodic datasets for the free BTC sample, prints Verdict: invalid (3 fail, 6 warn), a twelve-row checklist, the recomputed PnL with a net total return of -87.94%, and a cost table with a break-even of -0.15 bp per side.">
+</p>
+
+<sub>The script behind <code>backtest-audit</code>, run on a naive backtest of the free BTC sample:
+long for one bar after net taker buying. The backtest reports +1,441% for May 2025, because each
+trade earns the return of the bar its signal came from. Filled at the next bar's open, the same
+trades lose 6% with no trading costs and 88% after fees, spread and funding. Real output; long rows
+are cut at the window's edge.</sub>
 
 ## Install
 
@@ -37,6 +45,47 @@ Then ask in plain words: "Is this backtest real?", "What's the Sharpe of these 5
 
 Optional: `/plugin install aperiodic-data@quant-skills` also connects Aperiodic's MCP server, so the
 agent can fetch the free sample itself (no key), or more with your own Aperiodic account.
+
+## Three mistakes they catch
+
+Each picture is drawn from the free sample by the skill's own code, and the scripts in
+[`docs/media`](docs/media) rebuild them.
+
+**[`order-flow-imbalance`](plugins/quant-microstructure/skills/order-flow-imbalance/SKILL.md):
+a same-bar fit read as a forecast.**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/ofi-same-vs-next-dark.png">
+  <img src="docs/media/ofi-same-vs-next-light.png" width="800" alt="Two scatter plots of taker imbalance against log return, 8,927 five-minute bars of Binance BTC-USDT in May 2025. Against the same bar's return the fit is steep, R squared 0.3348. Against the next bar's return it is flat, R squared 0.0001.">
+</picture>
+
+Taker imbalance in a five-minute bar explains a third of that bar's return and almost none of the
+next one's. The same-bar fit is price impact. The skill reports both and calls only the second a
+forecast.
+
+**[`funding-carry`](plugins/quant-crypto-perps/skills/funding-carry/SKILL.md): the wrong bar read
+as the settled rate.**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/funding-settled-bar-dark.png">
+  <img src="docs/media/funding-settled-bar-light.png" width="800" alt="The Binance BTC-USDT funding estimate in five-minute bars over 18 and 19 May 2025, with two settlements at 08:00 UTC zoomed in. The settled rate, 0.5903 bp and 0.6040 bp, is in the bar that ends at 08:00; the bar labelled 08:00 shows 0.6205 bp and 0.5815 bp.">
+</picture>
+
+Bars are labelled at their open, so the rate Binance settled at 08:00 sits in the bar that ends at
+08:00. The bar labelled 08:00 already holds the next period's estimate. Over May's 92 settlements,
+the first matches Binance's own archive within 0.01 bp 91 times; the second, 63 times.
+
+**[`performance-metrics`](plugins/quant-foundations/skills/performance-metrics/SKILL.md): 252
+trading days on a market that never closes.**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/sharpe-annualisation-dark.png">
+  <img src="docs/media/sharpe-annualisation-light.png" width="800" alt="Two bars for the Sharpe ratio of the same five-minute BTC returns: 0.17 annualised with 252 periods a year, 3.48 with 105,120. A whisker shows the 95% interval of the second, from -3.24 to 10.21.">
+</picture>
+
+The same month of five-minute BTC returns has a Sharpe of 0.17 with 252 periods a year and 3.48
+with the 105,120 five-minute bars of a 365-day year. The 95% interval of the right one runs from
+-3.24 to 10.21: one month cannot tell it from zero.
 
 ## By use case
 

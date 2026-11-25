@@ -3,9 +3,19 @@ name: evals
 # Gate G3 (CONTRIBUTING.md): every eval case runs N times with the plugin and N times without, on
 # each model, and the README's results table is rebuilt from what came out.
 #
-# Started by hand: Actions > evals > Run workflow. It needs the ANTHROPIC_API_KEY repository
-# secret and costs money. 47 cases x 3 runs x 2 arms is 282 agent runs per model; from the pilot
-# runs, expect roughly US$60 to US$140 on Opus, less on Sonnet and much less on Haiku.
+# Started by hand: Actions > evals > Run workflow. It authenticates with one of two repository
+# secrets (Settings > Secrets and variables > Actions):
+#   ANTHROPIC_API_KEY        an API key from console.anthropic.com, billed per token; or
+#   CLAUDE_CODE_OAUTH_TOKEN  a Claude subscription token, from `claude setup-token` (valid a year),
+#                            counted against that subscription's usage limits.
+# `auth: auto` uses the OAuth token when it is set, else the API key. Claude Code itself prefers
+# the API key when both are in the environment, so the run step removes the one not chosen.
+#
+# 47 cases x 3 runs x 2 arms is 282 agent runs per model, plus the LLM graders' judge calls. On an
+# API key, expect roughly US$60 to US$140 on Opus from the pilot runs, less on Sonnet and much less
+# on Haiku. On a subscription the dollar figures are list-price estimates, not a bill, and the
+# usage limits are the real ceiling: try a pilot first (models: haiku, runs: 1, plugins:
+# quant-crypto-perps), and keep `jobs` low.
 # `max_cost_usd` is a ceiling per plugin and model, sized for the largest plugin
 # (quant-foundations, 24 cases); a run that hits it is marked partial in the table.
 #
@@ -27,6 +37,14 @@ on:
       max_cost_usd:
         description: "Cost ceiling per plugin and model, in US$"
         default: "80"
+      auth:
+        description: "Credential: auto (OAuth token if set, else API key), oauth or api-key"
+        type: choice
+        options: [auto, oauth, api-key]
+        default: auto
+      jobs:
+        description: "Cases run in parallel (blank: 2 on a subscription token, 4 on an API key)"
+        default: ""
       open_pr:
         description: "Open a pull request with the updated README table"
         type: boolean
@@ -62,6 +80,9 @@ jobs:
         model: ${{ fromJSON(needs.models.outputs.list) }}
     env:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+      AUTH_INPUT: ${{ inputs.auth }}
+      JOBS_INPUT: ${{ inputs.jobs }}
       MODEL: ${{ matrix.model }}
       RUNS: ${{ inputs.runs }}
       PLUGINS: ${{ inputs.plugins }}
@@ -69,12 +90,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Check the API key is set
+      - name: Choose the credential
         run: |
-          if [ -z "$ANTHROPIC_API_KEY" ]; then
-            echo "::error::Add the ANTHROPIC_API_KEY repository secret (Settings > Secrets and variables > Actions)."
+          auth="$AUTH_INPUT"
+          if [ "$auth" = auto ]; then
+            if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then auth=oauth; else auth=api-key; fi
+          fi
+          if [ "$auth" = oauth ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+            echo "::error::Add the CLAUDE_CODE_OAUTH_TOKEN repository secret: run 'claude setup-token' locally and paste the token (Settings > Secrets and variables > Actions)."
             exit 1
           fi
+          if [ "$auth" = api-key ] && [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::error::Add the ANTHROPIC_API_KEY or the CLAUDE_CODE_OAUTH_TOKEN repository secret (Settings > Secrets and variables > Actions)."
+            exit 1
+          fi
+          jobs="$JOBS_INPUT"
+          [ -n "$jobs" ] || { [ "$auth" = oauth ] && jobs=2 || jobs=4; }
+          echo "AUTH=$auth" >> "$GITHUB_ENV"
+          echo "JOBS=$jobs" >> "$GITHUB_ENV"
+          echo "Credential: $auth; $jobs case(s) in parallel"
 
       - uses: actions/setup-python@v5
         with:
@@ -100,8 +134,16 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           bwrap --ro-bind / / --dev /dev --proc /proc --unshare-net true && echo "bubblewrap works"
 
+      - name: Check the credential works (one short request)
+        run: |
+          if [ "$AUTH" = oauth ]; then unset ANTHROPIC_API_KEY; else unset CLAUDE_CODE_OAUTH_TOKEN; fi
+          out=$(claude -p "Reply with the single word OK." --model haiku --max-turns 1) || {
+            echo "::error::Claude Code could not authenticate with the $AUTH credential: $out"; exit 1; }
+          echo "$out"
+
       - name: Run every case with and without the plugin
         run: |
+          if [ "$AUTH" = oauth ]; then unset ANTHROPIC_API_KEY; else unset CLAUDE_CODE_OAUTH_TOKEN; fi
           # The sandbox hides the home directory, and the checkout lives under it; run from /tmp.
           cp -r "$GITHUB_WORKSPACE" /tmp/qs && cd /tmp/qs
           out="$GITHUB_WORKSPACE/results/$MODEL"
@@ -111,11 +153,16 @@ jobs:
             echo "::group::$p on $MODEL"
             # --threshold 0: low scores are results, not job failures. Exit 2 means the cost
             # ceiling was hit; the JSON is still written and marked partial.
-            claude plugin eval "plugins/$p" --model "$MODEL" --runs "$RUNS" -j 4 \
+            claude plugin eval "plugins/$p" --model "$MODEL" --runs "$RUNS" -j "$JOBS" \
               --trust-plugin --allow-tools Bash Write Edit --no-publish --threshold 0 \
               --max-cost-usd "$MAX_COST" \
               --json "$out/$p.json" --report "$out/$p.html" || echo "::warning::$p on $MODEL exited $?"
             echo "::endgroup::"
+            # A credential the eval's agents could not use ends every case the same way: stop early.
+            if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if "auth" in str(d.get("partialReason","")).lower() else 1)' "$out/$p.json" 2>/dev/null; then
+              echo "::error::$p on $MODEL: the eval's agents could not authenticate with the $AUTH credential. Try the other secret."
+              exit 1
+            fi
           done
 
       - uses: actions/upload-artifact@v4
