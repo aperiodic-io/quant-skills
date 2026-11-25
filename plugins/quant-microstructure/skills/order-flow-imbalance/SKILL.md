@@ -8,6 +8,10 @@ description: >-
   isBuyerMaker, trade signing, book imbalance, or whether flow predicts price.
 license: MIT
 compatibility: Python 3.11+ with numpy, pandas, scipy, statsmodels
+metadata:
+  use-cases: find-new-alpha
+  aperiodic-datasets: flow l1_imbalance l2_imbalance raw:trades raw:quotes
+  example-prompt: "Compute order-flow imbalance from these trades and test whether it predicts the next bar."
 ---
 
 # Order-flow imbalance

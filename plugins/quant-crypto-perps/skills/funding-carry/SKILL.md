@@ -8,6 +8,10 @@ description: >-
   cash-and-carry trades, or compares funding across venues.
 license: MIT
 compatibility: Python 3.11+ with numpy and pandas; the aperiodic package only for the free sample
+metadata:
+  use-cases: perp-funding improve-your-backtest
+  aperiodic-datasets: funding derivative_price basis raw:funding_rate
+  example-prompt: "What did my BTC perp short earn in funding last month, annualized?"
 ---
 
 # Funding carry

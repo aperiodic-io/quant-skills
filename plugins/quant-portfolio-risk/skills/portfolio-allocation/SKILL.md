@@ -8,6 +8,10 @@ description: >-
   vol targeting, position sizing, leverage to a volatility target, or portfolio weights.
 license: MIT
 compatibility: Python 3.11+ with numpy, pandas, scipy, scikit-learn; skfolio optional
+metadata:
+  use-cases: size-and-allocate
+  aperiodic-datasets: ohlcv
+  example-prompt: "Size these three strategies to a 15% volatility target, without look-ahead."
 ---
 
 # Portfolio allocation

@@ -8,6 +8,10 @@ description: >-
   cointegrated, for a hedge ratio, a spread half-life, pair screening, or a pairs or stat-arb backtest.
 license: MIT
 compatibility: Python 3.11+ with numpy, pandas and statsmodels; the aperiodic package only for the free sample
+metadata:
+  use-cases: find-new-alpha
+  aperiodic-datasets: ohlcv derivative_price
+  example-prompt: "Are these two perps cointegrated, and what is the spread's half-life?"
 ---
 
 # Pairs and mean reversion

@@ -8,6 +8,10 @@ description: >-
   dataset, or when joining tables of different frequencies.
 license: MIT
 compatibility: Python 3.11+ with numpy and pandas
+metadata:
+  use-cases: load-and-clean-data
+  aperiodic-datasets: ohlcv funding raw:trades
+  example-prompt: "Check this Parquet file before I use it: gaps, duplicates, units and timestamps."
 ---
 
 # Market data hygiene

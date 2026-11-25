@@ -35,6 +35,48 @@ Any agent     npx skills add aperiodic-io/quant-skills
 Then ask in plain words: "Is this backtest real?", "What's the Sharpe of these 5-minute returns?",
 "Are these two cointegrated?" The agent picks the skill from its description.
 
+Optional: `/plugin install aperiodic-data@quant-skills` also connects Aperiodic's MCP server, so the
+agent can fetch the free sample itself (no key), or more with your own Aperiodic account.
+
+## By use case
+
+<!-- use-cases:start -->
+Skills grouped by the job you are doing. A skill can serve more than one.
+
+**Improve your backtest.** Trust a backtest only after its fills, costs, funding, look-ahead and selection are checked. Aperiodic's data and notebooks for it: [aperiodic.io/use-cases/improve-your-backtest](https://aperiodic.io/use-cases/improve-your-backtest?utm_source=github&utm_medium=readme&utm_campaign=quant-skills).
+
+- [`backtest-audit`](plugins/quant-foundations/skills/backtest-audit/SKILL.md): "Audit this backtest before I trust it: fill timing, fees, funding and liquidations."
+- [`lookahead-audit`](plugins/quant-foundations/skills/lookahead-audit/SKILL.md): "Check these features for look-ahead before I backtest them."
+- [`overfitting-control`](plugins/quant-foundations/skills/overfitting-control/SKILL.md): "I tried 200 parameter sets. Is the best one's Sharpe real?"
+- [`performance-metrics`](plugins/quant-foundations/skills/performance-metrics/SKILL.md): "Give me the Sharpe, the drawdown and a tearsheet for these 5-minute returns."
+- [`funding-carry`](plugins/quant-crypto-perps/skills/funding-carry/SKILL.md): "What did my BTC perp short earn in funding last month, annualized?"
+
+**Find and test signals.** Test whether a signal predicts, for how long, and whether the best of many tries is real. Aperiodic's data and notebooks for it: [aperiodic.io/use-cases/find-new-alpha](https://aperiodic.io/use-cases/find-new-alpha?utm_source=github&utm_medium=readme&utm_campaign=quant-skills).
+
+- [`order-flow-imbalance`](plugins/quant-microstructure/skills/order-flow-imbalance/SKILL.md): "Compute order-flow imbalance from these trades and test whether it predicts the next bar."
+- [`pairs-mean-reversion`](plugins/quant-stat-arb/skills/pairs-mean-reversion/SKILL.md): "Are these two perps cointegrated, and what is the spread's half-life?"
+- [`signal-evaluation`](plugins/quant-foundations/skills/signal-evaluation/SKILL.md): "Does this order-flow signal predict returns, and for how many bars?"
+- [`lookahead-audit`](plugins/quant-foundations/skills/lookahead-audit/SKILL.md): "Check these features for look-ahead before I backtest them."
+- [`overfitting-control`](plugins/quant-foundations/skills/overfitting-control/SKILL.md): "I tried 200 parameter sets. Is the best one's Sharpe real?"
+
+**Execute smarter.** Measure what execution cost, against the right benchmark, with the signs right. Aperiodic's data and notebooks for it: [aperiodic.io/use-cases/execute-smarter](https://aperiodic.io/use-cases/execute-smarter?utm_source=github&utm_medium=readme&utm_campaign=quant-skills).
+
+- [`execution-tca`](plugins/quant-execution/skills/execution-tca/SKILL.md): "What did these fills cost against the arrival price, in basis points?"
+
+**Get perp funding right.** Settled funding, intervals that change, the sign for each side, and carry net of costs.
+
+- [`funding-carry`](plugins/quant-crypto-perps/skills/funding-carry/SKILL.md): "What did my BTC perp short earn in funding last month, annualized?"
+
+**Size and allocate.** Volatility targets and risk budgets estimated without look-ahead.
+
+- [`portfolio-allocation`](plugins/quant-portfolio-risk/skills/portfolio-allocation/SKILL.md): "Size these three strategies to a 15% volatility target, without look-ahead."
+
+**Load and clean the data.** Get data in, check it, and know what each column means before any analysis.
+
+- [`aperiodic-data`](plugins/aperiodic-data/skills/aperiodic-data/SKILL.md): "Load Aperiodic's free BTC sample and tell me what each column means."
+- [`market-data-hygiene`](plugins/quant-foundations/skills/market-data-hygiene/SKILL.md): "Check this Parquet file before I use it: gaps, duplicates, units and timestamps."
+<!-- use-cases:end -->
+
 ## The skills
 
 Seven plugins in three layers. **Foundations** is for anyone who backtests. Each **domain plugin**

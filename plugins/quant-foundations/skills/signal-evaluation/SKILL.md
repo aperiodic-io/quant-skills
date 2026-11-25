@@ -8,6 +8,10 @@ description: >-
   how strong a signal is, or which horizon it works at.
 license: MIT
 compatibility: Python 3.11+ with numpy, pandas, scipy (statsmodels for the cross-check tests)
+metadata:
+  use-cases: find-new-alpha
+  aperiodic-datasets: flow l1_imbalance l2_imbalance flow_indices positioning ohlcv
+  example-prompt: "Does this order-flow signal predict returns, and for how many bars?"
 ---
 
 # Signal evaluation

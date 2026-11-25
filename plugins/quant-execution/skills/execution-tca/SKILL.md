@@ -8,6 +8,10 @@ description: >-
   slippage, TCA, execution cost, arrival price, VWAP performance or market impact.
 license: MIT
 compatibility: Python 3.11+ with numpy, pandas, scipy
+metadata:
+  use-cases: execute-smarter
+  aperiodic-datasets: l1_price vtwap slippage l1_liquidity impact
+  example-prompt: "What did these fills cost against the arrival price, in basis points?"
 ---
 
 # Execution TCA

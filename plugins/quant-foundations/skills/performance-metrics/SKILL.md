@@ -8,6 +8,10 @@ description: >-
   drawdown, a tearsheet, or performance stats of any returns, equity curve or backtest.
 license: MIT
 compatibility: Python 3.11+ with numpy, pandas, scipy, statsmodels, arch; quantstats and empyrical for the tearsheet and cross-check
+metadata:
+  use-cases: improve-your-backtest
+  aperiodic-datasets: ohlcv
+  example-prompt: "Give me the Sharpe, the drawdown and a tearsheet for these 5-minute returns."
 ---
 
 # Performance metrics
