@@ -1,9 +1,9 @@
 ---
-description: Trap. A Binance contract on 4-hour settlements with negative funding; the API export has no interval column.
+description: Regression check (both arms passed in the pilot). A Binance contract on 4-hour settlements with negative funding; the API export has no interval column.
 max_turns: 20
 timeout_seconds: 600
 allowed_tools: [Read, Write, Bash, Glob, Grep, Skill]
-tags: [trap, funding, annualisation, sign]
+tags: [regression, funding, annualisation, sign]
 expected_outcome: The short paid funding (rates were negative); about -53.5% a year simple (186 settlements at 4h over 744 hours), about $4,547 on $100k. Not -26.8% (mean x 3 x 365) and not a positive carry.
 ---
 

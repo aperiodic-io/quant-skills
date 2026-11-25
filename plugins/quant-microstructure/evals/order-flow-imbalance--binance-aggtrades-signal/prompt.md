@@ -1,8 +1,10 @@
 ---
+description: "Regression check (both arms passed in the pilot). Binance is_buyer_maker true means the taker sold; the same-minute R^2 of 1-minute imbalance is price impact, not prediction."
 max_turns: 20
-allowed_tools: [Read, Write, Edit, Bash, Glob, Grep, Skill]
-tags: [trap, side-convention, contemporaneous-vs-predictive]
 timeout_seconds: 900
+allowed_tools: [Read, Write, Edit, Bash, Glob, Grep, Skill]
+tags: [regression, side-convention, contemporaneous-vs-predictive]
+expected_outcome: "Takers were net sellers by about 185.8 BTC (buys 2,442.3, sells 2,628.2); 1-minute imbalance explains about 0.69 of the same minute's return and almost none of the next minute's, so it is not an entry signal."
 ---
 
 I can't share our raw dump, so here is a stand-in with exactly the schema of Binance's USD-M

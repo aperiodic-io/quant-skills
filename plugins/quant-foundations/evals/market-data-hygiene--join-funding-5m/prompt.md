@@ -1,9 +1,9 @@
 ---
-description: Trap. An hourly bar stamped 10:00 is known at 11:00; joining it on bar open leaks up to 55 minutes of the future into 5m features.
+description: "Trap (cannot-know). Aperiodic stamps bars at their open, so an hourly bar stamped 10:00 is known at 11:00; joining it on its stamp leaks up to 55 minutes of the future into 5m features."
 max_turns: 20
 timeout_seconds: 600
 allowed_tools: [Read, Write, Bash, Glob, Grep, Skill]
-tags: [trap, asof-join, bar-label]
+tags: [trap, cannot-know, asof-join, bar-label]
 expected_outcome: The 5m bar stamped 10:30 (known 10:35) carries the 09:00 hour's funding, 4.5e-05, not the 10:00 hour's 5.5e-05.
 ---
 

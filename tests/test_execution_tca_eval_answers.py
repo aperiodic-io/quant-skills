@@ -1,0 +1,99 @@
+"""The eval traps of execution-tca: their expected answers, computed twice.
+
+Each test reads the case's own data (the CSV in the case folder and the tables in its prompt),
+computes the numbers its graders expect with the skill's script and with independent lines, and
+checks the graders' patterns accept them and reject the numbers the look-ahead bar gives.
+Offline. Run with -s to see the numbers.
+"""
+from __future__ import annotations
+
+import io
+import json
+import re
+from pathlib import Path
+
+import pandas as pd
+
+import tca
+
+EVALS = Path(__file__).resolve().parents[1] / "plugins" / "quant-execution" / "evals"
+
+
+def grader_pattern(case: str, grader: str) -> re.Pattern:
+    """The `pattern:` of a regex grader (a single-quoted YAML scalar)."""
+    text = (EVALS / case / "graders" / f"{grader}.md").read_text()
+    line = next(x for x in text.splitlines() if x.startswith("pattern:"))
+    value = line.split(":", 1)[1].strip()
+    assert value[0] == value[-1] == "'", "patterns are single-quoted YAML"
+    return re.compile(value[1:-1].replace("''", "'"))
+
+
+def prompt_table(case: str, name: str) -> str:
+    """The CSV block that follows the line starting with `name` in the case's prompt."""
+    text = (EVALS / case / "prompt.md").read_text()
+    after = text[text.index("\n" + name) + 1:]
+    return after.split("```\n", 2)[1]
+
+
+def test_aperiodic_bar_arrival_trap(tmp_path, capsys):
+    """execution-tca--aperiodic-bar-arrival: the arrival mid is the bar that ENDS at arrival."""
+    case = "execution-tca--aperiodic-bar-arrival"
+    bars_path = EVALS / case / "data" / "btc_l1_price_5m_2025-05-23.csv"
+    (tmp_path / "orders.csv").write_text(prompt_table(case, "orders.csv"))
+    (tmp_path / "fills.csv").write_text(prompt_table(case, "fills.csv"))
+    tca.main(["analyse", "--fills", str(tmp_path / "fills.csv"), "--orders", str(tmp_path / "orders.csv"),
+              "--input", str(bars_path), "--interval", "5m", "--json", str(tmp_path / "tca.json")])
+    capsys.readouterr()
+    res = json.loads((tmp_path / "tca.json").read_text())
+    per = {o["order_id"]: o for o in res["orders"]}
+    agg = res["aggregate"]
+
+    # independent: a bar stamped t holds the mid at t + 5m, so the mid at T is the bar stamped T - 5m
+    bars = pd.read_csv(bars_path, parse_dates=["time"]).set_index("time")["midprice"]
+    orders = pd.read_csv(io.StringIO(prompt_table(case, "orders.csv")))
+    fills = pd.read_csv(io.StringIO(prompt_table(case, "fills.csv")))
+    out, wrong = {}, {}
+    cost_sum = notional_sum = exec_notional = 0.0
+    for o in orders.itertuples():
+        t = pd.Timestamp(o.arrival_ts).tz_convert(None)
+        f = fills[fills.order_id == o.order_id]
+        s = 1 if o.side == "buy" else -1
+        cost_at = lambda mid: s * ((f.qty * f.price).sum() - f.qty.sum() * mid) + f.fee.sum()  # noqa: E731
+        mid, mid_wrong = bars[t - pd.Timedelta("5min")], bars[t]
+        out[o.order_id] = cost_at(mid) / (o.target_qty * mid) * 1e4
+        wrong[o.order_id] = cost_at(mid_wrong) / (o.target_qty * mid_wrong) * 1e4
+        cost_sum += cost_at(mid)
+        notional_sum += o.target_qty * mid
+        exec_notional += (f.qty * f.price).sum()
+        assert per[o.order_id]["arrival_mid"] == mid
+    overall = cost_sum / notional_sum * 1e4
+    per_exec = {k: per[k]["total"] / (fills[fills.order_id == k].eval("qty * price").sum()) * 1e4 for k in per}
+    print(f"tca.py: S1 {per['S1']['total_bps']:.2f}, B1 {per['B1']['total_bps']:.2f}, overall "
+          f"{agg['notional_weighted_bps']['total']:.2f} bps ({agg['total_cost']:,.2f} on "
+          f"{agg['paper_notional']:,.0f}; per executed notional S1 {per_exec['S1']:.2f}, B1 {per_exec['B1']:.2f}, "
+          f"overall {cost_sum / exec_notional * 1e4:.2f}; simple mean {agg['simple_mean_total_bps']:.2f}) | "
+          f"independent S1 {out['S1']:.2f}, B1 {out['B1']:.2f}, overall {overall:.2f} | look-ahead bar "
+          f"S1 {wrong['S1']:.2f}, B1 {wrong['B1']:.2f}")
+    assert per["S1"]["arrival_mid"] == 110805.95 and per["B1"]["arrival_mid"] == 108674.15
+    assert round(per["S1"]["avg_px"], 2) == 109845.0 and round(per["B1"]["avg_px"], 2) == 109135.5
+    for k in ("S1", "B1"):
+        assert abs(per[k]["total_bps"] - out[k]) < 1e-9
+    assert abs(agg["notional_weighted_bps"]["total"] - overall) < 1e-9
+    assert round(out["S1"], 2) == 88.71 and round(out["B1"], 2) == 44.46 and round(overall, 2) == 63.63
+    assert round(per["S1"]["execution_bps"], 2) == 86.72 and round(per["S1"]["fees_bps"], 2) == 1.98
+    assert round(per["B1"]["execution_bps"], 2) == 42.45 and round(per["B1"]["fees_bps"], 2) == 2.01
+    assert round(agg["total_cost"], 2) == 24407.33 and round(agg["paper_notional"]) == 3835572
+    assert round(per_exec["S1"], 2) == 89.48 and round(per_exec["B1"], 2) == 44.27
+    assert round(cost_sum / exec_notional * 1e4, 2) == 63.72 and round(agg["simple_mean_total_bps"], 2) == 66.58
+    assert round(wrong["S1"], 1) == 45.7 and round(wrong["B1"], 1) == -22.2
+
+    pats = {k: grader_pattern(case, g) for k, g in (("S1", "s1"), ("B1", "b1"), ("overall", "overall"))}
+    right = {"S1": [out["S1"], per_exec["S1"]], "B1": [out["B1"], per_exec["B1"]],
+             "overall": [overall, cost_sum / exec_notional * 1e4]}
+    for k, values in right.items():
+        for v in values:
+            assert pats[k].search(f'{{"{k}_bps": {v:.2f}}}'), (k, v)
+    look_ahead_overall = (wrong["S1"] * 15 * 110326.85 + wrong["B1"] * 20 * 109400.05) / (15 * 110326.85 + 20 * 109400.05)
+    for k, v in (("S1", wrong["S1"]), ("B1", wrong["B1"]), ("overall", look_ahead_overall),
+                 ("overall", agg["simple_mean_total_bps"])):
+        assert not pats[k].search(f'{{"{k}_bps": {v:.2f}}}'), (k, v)

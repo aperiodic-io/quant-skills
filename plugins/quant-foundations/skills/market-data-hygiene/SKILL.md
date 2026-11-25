@@ -49,8 +49,9 @@ repository is published by Aperiodic): `--source aperiodic --sample btc-5m --dat
 3. **Types**: timestamps tz-aware UTC; floats float64 (cast float32 before any sum or difference).
 4. **Duplicates**: bars by `time` (decide which copy is right); trades by `trade_id`, never by
    timestamp.
-5. **Gaps versus zeros**: a missing bar stays missing (NaN), never forward-filled volume. A zero
-   with no update behind it is missing data, not a zero. Report coverage.
+5. **Gaps versus zeros**: a missing bar stays missing (NaN), never forward-filled volume. A
+   snapshot (funding, mark) with no update in its bar repeats its last value: unchanged, not
+   missing. Only the venue's settled history tells a real zero from a capture gap. Report coverage.
 6. **Units**: sizes in base units (OKX: contracts x contract value); notional in quote currency;
    watch 1000x names (`1000PEPE`) and inverse contracts.
 7. **Resample** only with the bar rules (López de Prado 2018, ch. 2), and keep left labels:
@@ -66,7 +67,8 @@ repository is published by Aperiodic): `--source aperiodic --sample btc-5m --dat
    ```
    Bars are known at `time + interval`; event tables at `ts_recv` if present, else `ts_event`. Set
    `--latency` to your real delay between seeing a value and acting on it; `--tolerance` drops
-   stale matches. In code: `from asof_join import asof_join, known_at`.
+   stale matches. In code: `from asof_join import asof_join, known_at`. A value in force at an
+   instant T (a funding settlement, a fill) is the bar that ENDS at T, stamped T - interval.
 9. **Re-run `check_data.py` on the output** and keep both reports with the result.
 
 ## Gotchas
@@ -84,9 +86,13 @@ repository is published by Aperiodic): `--source aperiodic --sample btc-5m --dat
   rules (`"5min"`, `"1h"`, `"1D"`) default to left, which is right for left-labelled bars only.
 - **A source stamped at the close** (some vendors, many CSV exports) must be shifted:
   `time = time - interval` before any join, or every join leaks one bar.
-- **Zero is not missing.** Aperiodic's free NVDA-USDT perp slice (1h, July 2026) shows
-  `funding_rate == 0` in 75% of 744 hours and no funding update in 66%; 491 hours are zero with
-  no update behind them. Counting them as zero carry is wrong; mark them missing and report coverage.
+- **No update is not missing.** Aperiodic's `funding_rate_update_frequency` = 0 means the estimate
+  did not change in that bar; the bar repeats the last value. On the free NVDA-USDT perp slice
+  (1h, July 2026) `funding_rate == 0` in 75% of 744 hours and 66% had no update, and Binance's
+  archive paid exactly 0 at every settlement whose last hour had no update (60 of 60): those
+  zeros are real, and dropping them as missing overstates the carry. `check_data.py` counts them
+  under `zero_vs_missing`: decide them with the venue's history, never by dropping or zero-filling
+  silently.
 - **Never dedupe trades on timestamp.** Distinct trades share a timestamp all the time; dedupe on
   `trade_id`.
 - **`side = "unknown"` is not noise to drop.** Keep those trades in volume, leave them out of

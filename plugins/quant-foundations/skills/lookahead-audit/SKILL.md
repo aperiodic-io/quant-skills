@@ -73,7 +73,9 @@ this repository is published by Aperiodic): `--source aperiodic --sample btc-5m 
 - **Same-bar execution**: `signal * ret` on the same row trades bar t's return with a signal
   computed from bar t. Shift the position, or use the next bar's return.
 - **Bar labels**: a bar stamped 00:00 at 5m closes at 00:05. Using its close "at 00:00" is one bar
-  of look-ahead, and joining an hourly bar on its stamp is up to an hour of it.
+  of look-ahead, and joining an hourly bar on its stamp is up to an hour of it. Mixed sources are
+  where it hides: bars you stamp at their close, merged on equal timestamps with bars stamped at
+  their open (Aperiodic's), take the bar that starts at each close. Join on `known_at` instead.
 - **Resampling with right labels** (`label="right"`, or pandas `"W"` and `"ME"`, which label on the
   right by default) stamps a bucket with its close; read as an open, every later join is early.
 - **`merge_asof(direction="forward" | "nearest")`** attaches a later row. Backward only.

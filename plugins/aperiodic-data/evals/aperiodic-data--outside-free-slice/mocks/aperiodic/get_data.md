@@ -1,2 +1,8 @@
+---
+error: true
+---
 
-Error: HTTP 401 Unauthorized. This request (flow, binance-futures, perpetual-ETH-USDT:USDT, 1m, 2024-03-01 to 2024-03-31) is outside the free preview. Without a credential only two slices are served: perpetual-NVDA-USDT:USDT 1h July 2026 and perpetual-BTC-USDT:USDT 5m May 2025. Sign in, or send an X-API-KEY whose plan includes this dataset, range and interval.
+HTTP 401 Unauthorized
+WWW-Authenticate: Bearer realm="OAuth", resource_metadata="https://aperiodic.io/.well-known/oauth-protected-resource/mcp", scope="mcp:read", error="invalid_token", error_description="Sign in free to Aperiodic: every metric for Q3 2026 on BTC, ETH, SOL and 10 RWA perps, no card"
+
+MCP error -32001: A free Aperiodic account covers every metric for Q3 2026 on BTC, ETH, SOL and 10 RWA perps in hourly to daily bars, with no card. Sign in to continue, or send an API key in X-API-KEY. Without either, only the preview is served: perpetual-NVDA-USDT:USDT on binance-futures, 1h, 2026-07-01 to 2026-07-31; or perpetual-BTC-USDT:USDT on binance-futures, 5m, 2025-05-01 to 2025-05-31.

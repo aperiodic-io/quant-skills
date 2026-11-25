@@ -1,7 +1,10 @@
 ---
+description: "Trap. Daily vol targeting on a 24/7 asset: the volatility that sizes day t must use returns up to t-1 only, annualised on 365 days."
 max_turns: 15
+timeout_seconds: 600
 allowed_tools: [Read, Write, Bash, Glob, Grep, Skill]
 tags: [trap, lookahead, annualisation]
+expected_outcome: "Past-only 30-day volatility, 0.20 / sqrt(365) a day, cap 3: realised volatility about 24.2% and Sharpe about -0.19. The same-day estimate gives about 20.3% and +0.22; 252 days gives a Sharpe of about -0.16."
 ---
 
 We hold BTC and want to scale the position daily to a 20% annualised volatility target, using a

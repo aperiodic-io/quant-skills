@@ -1,7 +1,7 @@
 """Known-answer tests for market-data-hygiene (check_data.py, asof_join.py, resample_bars.py).
 
 Synthetic fixtures carry planted problems with known counts; every one must be flagged with that
-count. Network tests check the free NVDA funding slice (zero versus missing) and that 5m bars
+count. Network tests check the free NVDA funding slice (zeros with no update) and that 5m bars
 resampled to 1h equal Binance's own 1h klines.
 """
 from __future__ import annotations
@@ -134,15 +134,17 @@ def test_invalid_side_and_crossed_quotes_and_single_clock():
     assert rows(cd.check(q, kind="quotes"))["crossed"]["count"] == 2
 
 
-def test_funding_zero_with_no_update_is_missing_not_zero():
+def test_funding_zero_with_no_update_is_an_unchanged_rate_not_a_gap():
     t = pd.date_range("2026-07-01", periods=100, freq="1h", tz="UTC")
     fr = np.full(100, 1e-4)
     upd = np.full(100, 0.01)
-    fr[40:70], upd[40:70] = 0.0, 0.0      # 30 hours: no update, rate shows 0 -> missing
+    fr[40:70], upd[40:70] = 0.0, 0.0      # 30 hours: no update, rate shows 0 -> unchanged, flagged
     fr[80:85] = 0.0                       # 5 hours: the venue published 0 -> a real zero
     r = rows(cd.check(pd.DataFrame({"time": t, "funding_rate": fr, "funding_rate_update_frequency": upd}),
                       kind="funding", interval="1h"))
-    assert r["zero_vs_missing"]["count"] == 30 and "MISSING" in r["zero_vs_missing"]["detail"]
+    d = r["zero_vs_missing"]["detail"]
+    assert r["zero_vs_missing"]["count"] == 30 and "did not change" in d and "not missing" in d
+    assert "MISSING" not in d
     r2 = rows(cd.check(pd.DataFrame({"time": t, "funding_rate": fr}), kind="funding", interval="1h"))
     assert "cannot be told apart" in r2["zero_vs_missing"]["detail"]
 
@@ -257,13 +259,13 @@ def net(tmp_path_factory):
 
 
 @pytest.mark.network
-def test_nvda_free_slice_funding_zeros_are_mostly_missing(net):
+def test_nvda_free_slice_funding_zeros_are_flagged_as_unchanged(net):
     fu = qsio.fetch_aperiodic("funding", sample="nvda-1h")
     zero = (fu["funding_rate"] == 0).mean()
     none = (fu["funding_rate_update_frequency"] == 0).mean()
     r = rows(cd.check(fu, kind="funding", interval="1h"))["zero_vs_missing"]
     print(f"\nNVDA-USDT perp, 1h, July 2026: funding_rate == 0 in {zero:.0%} of {len(fu)} hours; no update in "
-          f"{none:.0%}; check_data flags {r['count']} hours as missing")
+          f"{none:.0%}; check_data flags {r['count']} zero hours with no update (an unchanged rate)")
     assert round(zero, 2) == 0.75 and round(none, 2) == 0.66 and r["status"] == "warn"
 
 

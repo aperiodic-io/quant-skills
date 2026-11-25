@@ -202,10 +202,12 @@ def check(df: pd.DataFrame, *, kind: str = "auto", interval: str | None = None,
         zero = fr == 0
         if upd:
             none = (df[upd].fillna(0) == 0)
-            n_missing = int((zero & none).sum())
-            rep.add("zero_vs_missing", "warn" if n_missing else "pass", n_missing,
+            n_unchanged = int((zero & none).sum())
+            rep.add("zero_vs_missing", "warn" if n_unchanged else "pass", n_unchanged,
                     f"funding_rate is 0 in {zero.mean():.0%} of rows and '{upd}' shows no update in {none.mean():.0%}; "
-                    f"{n_missing} rows are 0 with no update: treat them as MISSING, not zero funding")
+                    f"{n_unchanged} rows are 0 with no update: the rate did not change in those bars, which is "
+                    "not missing data. Confirm the zeros against the venue's settled history before computing "
+                    "carry; never drop them or fill them")
         else:
             rep.add("zero_vs_missing", "warn" if zero.any() else "pass", int(zero.sum()),
                     f"funding_rate is 0 in {zero.mean():.0%} of rows and there is no update-count column: "

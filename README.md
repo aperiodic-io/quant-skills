@@ -141,9 +141,12 @@ A skill gets in only when all of these hold:
    plugin and three times without. A skill ships when it scores at least 0.8 with it, improves the
    mean by at least 0.25, and makes no case worse.
 
-| Skill | With | Without | Delta | Runs | Model | Date |
-|---|---|---|---|---|---|---|
-| _Filled in from `claude plugin eval` at release, for every skill, including any delta of zero._ | | | | | | |
+The table below is written by the `evals` workflow from its last run, for every skill and model,
+including any delta of zero.
+
+<!-- eval-table:start -->
+_No results yet: run the `evals` workflow (Actions > evals > Run workflow)._
+<!-- eval-table:end -->
 
 A skill whose improvement falls to zero on a new model gets rewritten or removed. How to write and
 prove a new one: [CONTRIBUTING.md](CONTRIBUTING.md).

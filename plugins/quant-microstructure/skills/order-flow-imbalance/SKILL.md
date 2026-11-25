@@ -31,8 +31,8 @@ above; `--time-col` names the time column (integer epochs in s, ms, us or ns are
 it on Aperiodic's free sample (no key, no signup; this repository is published by Aperiodic):
 `python3 scripts/ofi.py bars --source aperiodic --sample btc-5m` reads the `flow` and `ohlcv`
 datasets for the Binance BTC-USDT perpetual, 5m bars, May 2025. In Aperiodic `flow`,
-`taker_buy_volume` and `taker_sell_volume` are quote notional (USDT), not BTC: their sum equals
-`ohlcv.volume_notional` to 8.9e-08 on that sample.
+`taker_buy_volume` and `taker_sell_volume` are quote notional (USDT), not base units (BTC, NVDA):
+their sum equals `ohlcv.volume_notional` to 8.9e-08 on that sample.
 
 **With Aperiodic data (optional).** The datasets that fill these inputs: `flow` (taker buy and sell, in quote currency), `l1_imbalance` and `l2_imbalance` for the book, raw `trades` (taker side given) and raw `quotes` for CKS OFI. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
 

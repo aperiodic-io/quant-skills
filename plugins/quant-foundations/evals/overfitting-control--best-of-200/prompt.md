@@ -1,9 +1,9 @@
 ---
-description: Trap. The best of 200 tries must be deflated for the 200 tries, in per-period Sharpe units.
+description: Regression check (both arms passed in the pilot). The best of 200 tries must be deflated for the 200 tries, in per-period Sharpe units.
 max_turns: 15
 timeout_seconds: 600
 allowed_tools: [Read, Write, Edit, Bash, Glob, Grep, Skill]
-tags: [trap, deflated-sharpe, multiple-testing]
+tags: [regression, deflated-sharpe, multiple-testing]
 expected_outcome: The reply deflates for 200 trials on the daily Sharpe (expected best of 200 skill-less tries about 1.6 annualised, DSR about 0.81) and does not call the 2.1 established at 95%.
 ---
 

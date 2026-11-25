@@ -1,0 +1,163 @@
+name: evals
+
+# Gate G3 (CONTRIBUTING.md): every eval case runs N times with the plugin and N times without, on
+# each model, and the README's results table is rebuilt from what came out.
+#
+# Started by hand: Actions > evals > Run workflow. It needs the ANTHROPIC_API_KEY repository
+# secret and costs money. 47 cases x 3 runs x 2 arms is 282 agent runs per model; from the pilot
+# runs, expect roughly US$60 to US$140 on Opus, less on Sonnet and much less on Haiku.
+# `max_cost_usd` is a ceiling per plugin and model, sized for the largest plugin
+# (quant-foundations, 24 cases); a run that hits it is marked partial in the table.
+#
+# GitHub's runners do not run as root, so `claude plugin eval` can confine the agents' shell with
+# bubblewrap; a root container cannot (Bash gets a read-only working directory there).
+
+on:
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "Models, comma-separated"
+        default: "opus,sonnet,haiku"
+      runs:
+        description: "Runs per case, per arm (with and without the plugin)"
+        default: "3"
+      plugins:
+        description: "Plugins, comma-separated (blank: all)"
+        default: ""
+      max_cost_usd:
+        description: "Cost ceiling per plugin and model, in US$"
+        default: "80"
+      open_pr:
+        description: "Open a pull request with the updated README table"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: evals
+  cancel-in-progress: false
+
+jobs:
+  models:
+    runs-on: ubuntu-latest
+    outputs:
+      list: ${{ steps.split.outputs.list }}
+    steps:
+      - id: split
+        env:
+          MODELS: ${{ inputs.models }}
+        run: |
+          echo "list=$(python3 -c 'import json,os; print(json.dumps([m.strip() for m in os.environ["MODELS"].split(",") if m.strip()]))')" >> "$GITHUB_OUTPUT"
+
+  eval:
+    needs: models
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        model: ${{ fromJSON(needs.models.outputs.list) }}
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      MODEL: ${{ matrix.model }}
+      RUNS: ${{ inputs.runs }}
+      PLUGINS: ${{ inputs.plugins }}
+      MAX_COST: ${{ inputs.max_cost_usd }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the API key is set
+        run: |
+          if [ -z "$ANTHROPIC_API_KEY" ]; then
+            echo "::error::Add the ANTHROPIC_API_KEY repository secret (Settings > Secrets and variables > Actions)."
+            exit 1
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: The libraries the skills' scripts use
+        run: pip install -r requirements-test.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Claude Code
+        run: |
+          npm install -g @anthropic-ai/claude-code
+          claude --version
+
+      - name: OS sandbox for the agents' shell (bubblewrap, socat)
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q bubblewrap socat
+          # Ubuntu 24.04 blocks unprivileged user namespaces through AppArmor; bubblewrap needs them.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          bwrap --ro-bind / / --dev /dev --proc /proc --unshare-net true && echo "bubblewrap works"
+
+      - name: Run every case with and without the plugin
+        run: |
+          # The sandbox hides the home directory, and the checkout lives under it; run from /tmp.
+          cp -r "$GITHUB_WORKSPACE" /tmp/qs && cd /tmp/qs
+          out="$GITHUB_WORKSPACE/results/$MODEL"
+          mkdir -p "$out"
+          [ -n "$PLUGINS" ] || PLUGINS=$(ls plugins | paste -sd, -)
+          for p in ${PLUGINS//,/ }; do
+            echo "::group::$p on $MODEL"
+            # --threshold 0: low scores are results, not job failures. Exit 2 means the cost
+            # ceiling was hit; the JSON is still written and marked partial.
+            claude plugin eval "plugins/$p" --model "$MODEL" --runs "$RUNS" -j 4 \
+              --trust-plugin --allow-tools Bash Write Edit --no-publish --threshold 0 \
+              --max-cost-usd "$MAX_COST" \
+              --json "$out/$p.json" --report "$out/$p.html" || echo "::warning::$p on $MODEL exited $?"
+            echo "::endgroup::"
+          done
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: evals-${{ matrix.model }}
+          path: results/
+          if-no-files-found: warn
+
+  table:
+    needs: eval
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: evals-*
+          merge-multiple: true
+          path: results
+
+      - name: Build the results table
+        run: |
+          python3 tools/eval_table.py results --readme README.md | tee table.md
+          cat table.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Open a pull request with the table
+        if: inputs.open_pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if git diff --quiet README.md; then echo "README unchanged"; exit 0; fi
+          branch="evals/run-${{ github.run_id }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add README.md
+          git commit -m "README: eval results from run ${{ github.run_id }}"
+          git push origin "$branch"
+          printf 'Results of the evals workflow, run %s.\n\nThe full reports (one HTML per plugin and model) are in the run'"'"'s artifacts.\n\n%s\n' \
+            "$RUN_URL" "$(cat table.md)" > body.md
+          gh pr create --base main --head "$branch" --title "Eval results (run ${{ github.run_id }})" --body-file body.md \
+            || echo "::warning::Could not open the PR (Settings > Actions > General > allow Actions to create pull requests). The branch $branch has the table."
