@@ -1,0 +1,154 @@
+---
+name: backtest-audit
+description: >-
+  Audits a backtest before anyone believes it: a 12-point checklist (fill timing, look-ahead,
+  survivorship, fees and spread, perp funding with its sign, liquidation on the bar's high/low,
+  capacity, PnL accounting, metrics, selection, out of sample, data), an independent PnL
+  recomputation, the break-even cost per trade and a verdict. Use when someone shares or asks for
+  a backtest, a strategy PnL, an equity curve or a Sharpe, or asks whether a trading idea works.
+license: MIT
+compatibility: Python 3.11+ with numpy, pandas, scipy
+---
+
+# Backtest audit
+
+Every strategy result goes through here before it is reported. The model can write a backtest;
+what it gets wrong is the plumbing that decides whether the number is real: a position that earns
+the return of the bar that produced its signal, fees charged on PnL instead of traded notional,
+funding left out or given the wrong sign for shorts, a liquidation the close never showed. The
+scripts recompute the PnL independently from the target positions, compare it with the
+backtest's own output line by line, and say which of the twelve checks fail and why. Analysis
+only: nothing here places an order or says what to trade.
+
+## Data
+
+The audit needs the bars, the **target position the strategy decided at the end of each bar**
+(the series before any `.shift(1)`), and ideally the backtest's own per-bar output so the two can
+be reconciled.
+
+| Input | Columns | Notes |
+|---|---|---|
+| bars (`--input`) | `time`, `open`, `high`, `low`, `close` | `time` = bar open, UTC (left-labelled); optional `volume_notional` or `volume` (capacity), a spread column in bp (`--spread-col`) |
+| targets (`--positions` or a column of `--input`) | `time`, the target (`--pos-col`) | units or contracts (`--sizing units`), or a weight of capital (`fixed-notional`, `compound`) |
+| backtest output (`--results`) | `time`, `pnl` | optional `gross`, `fee` (a positive cost), `funding` (signed: + received) |
+| settled funding (`--funding`) | `settle_ts`, `rate` | optional `mark`; or `--funding-bars` with running estimates (settled = the bar that ENDS at the settlement) |
+| universe (`--universe`) | `symbol`, `listed`, `delisted` | for survivorship |
+
+Use your own data: pass `--input bars.parquet --positions targets.csv --results backtest.csv`
+with the columns above. Or try it on Aperiodic's free sample (no key, no signup; this repository
+is published by Aperiodic): `python scripts/audit_backtest.py --demo` runs the whole audit on the
+BTC-USDT perp, Binance, 5m, May 2025 (`ohlcv`, `flow`, `l1_liquidity`, `funding`,
+`derivative_price`). `--source aperiodic --sample btc-5m` loads the bars for any script.
+
+**With Aperiodic data (optional).** The datasets that fill these inputs: `ohlcv` for prices, `funding` for settlements (rebuild them with `funding-carry`), `derivative_price` for the mark price a liquidation uses, `l1_liquidity` for the quoted spread and `slippage` for what trades actually paid. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+
+## Procedure
+
+1. **Get the targets, not the held positions.** In the user's code, take the position series
+   computed from bar t's data before it is shifted. If only held positions exist, pass
+   `--positions-are held`; the timing check then cannot be done from data and check 2 carries it.
+   Get the backtest's per-bar PnL (and fee and funding columns if it has them) for `--results`.
+2. **Ask for, or state, the cost and funding assumptions.** Fee per fill in bp (taker unless the
+   strategy rests orders), half spread (`--half-spread-bps` or `--spread-col`), slippage, the
+   settled funding series for a perp, the capital and the venue's maintenance margin rate.
+   If the user gives no fee, label the one you use as an assumption and lead with the break-even
+   cost instead, which needs no fee.
+3. **Run the audit:**
+
+   ```bash
+   python scripts/audit_backtest.py --input bars.parquet --positions targets.csv --pos-col target \
+     --interval 5m --sizing fixed-notional --capital 100000 --fee-bps 5 --spread-col spread_bps \
+     --funding settled.csv --results backtest.csv --mmr 0.005 --trials 1 --json audit.json
+   ```
+
+   Add what you know: `--universe` (survivorship), `--lot`, `--min-notional`, `--oos-start`
+   (the out-of-sample date fixed before testing), `--user-sharpe` (the Sharpe the backtest
+   reported), `--lookahead-audited` once check 2 is done, `--instrument spot|dated` for non-perps,
+   `--inverse --contract-value 100` for coin-margined contracts, `--symbol` when files hold several.
+4. **Read every FAIL first.** A FAIL means the number as stated is wrong; the evidence column says
+   by how much (check 8 splits the gap into timing, costs and funding). Fix the cause in the
+   user's code, or report the recomputed number instead of theirs.
+5. **Close the WARNs by hand-off,** not by argument: check 2 with `lookahead-audit` on the signal
+   code, check 9 with `performance-metrics` (intervals, drawdowns), check 10 with
+   `overfitting-control` (deflated Sharpe from the number of trials), check 12 with
+   `market-data-hygiene`, check 7's impact estimate with `execution-tca`. Rerun with the flags
+   that record each result.
+6. **Read the cost curve.** `cost_sensitivity.py` (also inside the audit report) gives net PnL and
+   Sharpe at each all-in cost per side and the break-even:
+   c* = (gross PnL + funding) / traded notional, in bp per side; a round trip costs 2 c*.
+   Compare c* with the user's real fee tier plus half spread plus slippage. A negative c* means the
+   strategy loses before costs.
+7. **Liquidation needs the bar's extremes.** `liquidation_check.py --capital C --mmr m` tests
+   each bar's low (longs) or high (shorts) against the liquidation price. Its default mmr of 0
+   finds only wipe-outs; pass the venue's rate for the size traded.
+8. **Writing a backtest from scratch?** Use `recompute_pnl.py` as the engine rather than
+   `pos * ret`: it fills at the next bar's open by default (`--same-bar` fills at the signal
+   bar's close, only when the user asks for zero latency), charges costs on traded notional and
+   books funding at each settlement. Then audit it like any other backtest.
+
+## Gotchas
+
+- **Same-bar execution is the commonest fake edge.** `signal = f(bar t); pnl = signal * ret[t]`
+  lets the position earn the move that produced its signal. Demo, "long for a bar after a bar
+  with positive taker volume delta", BTC 5m May 2025: gross Sharpe 128.3 same-bar, -1.97 with
+  next-bar fills. Check 1 recognises it by matching the backtest's PnL against each timing.
+- **Fees go on traded notional at every fill, both directions.** In the demo, 4098 fills at 5 bp
+  plus half the quoted spread turn a zero-cost total return of -6.12% (Sharpe -2.72) into
+  -87.94% (Sharpe -91.29). Fees computed as a share of PnL are tiny and track |PnL|; check 4
+  catches the pattern.
+- **Funding: positive rate means longs pay shorts.** Payment = quantity x mark price x rate, at
+  each settlement, for the position held in the bar that ENDS at the settlement. A short receives
+  when the rate is positive; `-abs(position) * rate` charges it instead (check 5 flags this).
+  Intervals differ by venue and change over time: use the venue's settled history, not a
+  constant. Identity the tests hold to 1e-9 on real data: a constant 1x long on BTC in May 2025
+  returned the price return 10.9931% minus funding paid 0.4823% of capital at 92 settlements.
+- **The close is not the worst price of the bar.** A 10x long whose bar wicks to 88.00 and closes at
+  100.00 is liquidated at 90.46 (mmr 0.005); a close-only check never sees it, and every bar after
+  it is fiction.
+- **A gross Sharpe on 5m bars means little without the break-even.** The demo's break-even is
+  -0.15 bp per side: no fee level makes it pay. Lead with that number.
+- **Fixed notional vs compounding.** Fixed notional is right for the cost curve and for reading
+  edge per trade; compounding is right for an equity curve. With costs larger than capital,
+  fixed notional "loses" more than the account holds; the audit then reports the equity as used
+  up instead of continuing.
+- **Inverse contracts:** PnL is quantity x contract value x (1/entry - 1/exit) in coin, fees and
+  funding in coin too; pass `--inverse`. Linear PnL on an inverse contract is wrong in sign of
+  convexity and in currency.
+- **Survivorship needs the universe as it was.** Symbols that were listed at the start and
+  delisted before the end must be eligible; a backtest over today's listings fails check 3.
+- **A Sharpe annualised with 252 on 24/7 bars** is caught by check 9 when `--user-sharpe` is
+  given (it infers the periods per year the number implies).
+
+## How to report
+
+- The verdict in one line first: "valid as stated", "valid with caveats", or "invalid", and the
+  checks that decided it.
+- The table of twelve checks with status and evidence (paste the script's table).
+- The independent recomputation: gross, fees, spread, slippage, funding and net, the fill
+  convention (next bar's open), the sizing, and every cost and funding assumption with its
+  source; where an assumption is yours, say so.
+- The break-even cost per side and per round trip, next to the user's fee tier.
+- What was not checked and which skill will check it. Never call a strategy profitable from gross
+  numbers, and never recommend trading it.
+
+## Then
+
+- `lookahead-audit`: the signal and label code (check 2).
+- `performance-metrics`: Sharpe intervals, drawdowns, the right periods per year (check 9).
+- `overfitting-control`: deflated Sharpe and PBO when more than one configuration was tried (check 10).
+- `market-data-hygiene`: gaps, units, bar labels (check 12).
+- `signal-evaluation`: whether the signal predicts at all before costs.
+- `funding-carry`: settlement intervals and settled vs estimated funding; `execution-tca`: impact.
+
+Check-by-check decision rules: `references/checklist.md` (read it when a status needs explaining).
+
+## Sources
+
+- Arnott, Harvey and Markowitz (2019), A backtesting protocol in the era of machine learning.
+  https://doi.org/10.3905/jfds.2019.1.064
+- Bailey, Borwein, López de Prado and Zhu (2014), Pseudo-mathematics and financial charlatanism.
+  https://doi.org/10.1090/noti1105
+- Harvey and Liu (2015), Backtesting. https://papers.ssrn.com/sol3/papers.cfm?abstract_id=2345489
+- López de Prado (2018), Advances in Financial Machine Learning, Wiley, chapters 11-12.
+- Binance, Introduction to Binance Futures Funding Rates (sign, payment = mark x size x rate).
+  https://www.binance.com/en/support/faq/introduction-to-binance-futures-funding-rates-360033525031

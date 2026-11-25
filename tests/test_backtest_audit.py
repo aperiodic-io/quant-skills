@@ -1,0 +1,358 @@
+"""Known-answer tests for backtest-audit.
+
+- recompute_pnl equals hand-computed ledgers to 1e-12 (linear and inverse, every fill timing);
+- identities: a flat position gives zero PnL; a constant 1x long perp gives the price return
+  minus the funding paid;
+- six planted-bug backtests (same-bar execution, no funding, wrong funding sign for shorts, fees
+  on PnL, liquidation the close never saw, survivorship) are each flagged FAIL, 6/6, and a clean
+  control has no FAIL and reaches "valid as stated";
+- network: the same identity on Aperiodic's free BTC 5m sample with Binance's settled funding
+  archive (May 2025), and the worked example quoted in SKILL.md.
+
+The planted backtests are written the way people write vectorised backtests (pandas shifts),
+independently of recompute_pnl, so the audit is tested against code it did not produce.
+"""
+import json
+import math
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import audit_backtest as ab
+import cost_sensitivity as cs
+import liquidation_check as lc
+import recompute_pnl as rp
+from conftest import FIXTURES
+
+T0 = pd.Timestamp("2025-01-01", tz="UTC")
+
+
+def _bars(o, c, h=None, l=None, start=T0, freq="5min"):
+    o, c = np.asarray(o, float), np.asarray(c, float)
+    h = np.maximum(o, c) + 0.5 if h is None else np.asarray(h, float)
+    l = np.minimum(o, c) - 0.5 if l is None else np.asarray(l, float)
+    return pd.DataFrame({"time": pd.date_range(start, periods=len(o), freq=freq), "open": o,
+                         "high": h, "low": l, "close": c})
+
+
+# ----------------------------------------------------------------------------- hand ledgers
+HAND_BARS = _bars([100, 101, 103, 102, 104], [101, 102, 102, 105, 103])
+HAND_TARGET = [1, 1, -2, 0, 0]
+HAND_FUNDING = pd.DataFrame({"settle_ts": [T0 + pd.Timedelta("15min"), T0 + pd.Timedelta("20min")],
+                             "rate": [0.001, -0.002], "mark": [102.5, np.nan]})
+
+
+def test_hand_ledger_next_open_linear():
+    f = HAND_FUNDING.drop(columns="mark").assign(mark=[102.5, 105.0])
+    led = rp.ledger(HAND_BARS, HAND_TARGET, interval="5m", fee_bps=10, funding=f)
+    # bar by bar, worked by hand: fills at the NEXT bar's open
+    assert led["position"].tolist() == [0, 1, 1, -2, 0]
+    assert led["fill_price"].tolist() == [100, 101, 103, 102, 104]
+    exp_gross = [0, 1, 0, -6, 2]                 # gap + held-position move
+    exp_fee = [0, 0.101, 0, 0.306, 0.208]        # 10 bp of 101, 306, 208 traded
+    exp_fund = [0, 0, -0.1025, -0.42, 0]         # long 1 x 102.5 x 0.001 paid; short 2 x 105 x -0.002 paid
+    exp_net = [0, 0.899, -0.1025, -6.726, 1.792]
+    for col, exp in (("gross_pnl", exp_gross), ("fee", exp_fee), ("funding", exp_fund), ("net_pnl", exp_net)):
+        assert np.allclose(led[col], exp, rtol=0, atol=1e-12), col
+    s = rp.summarize(led, capital=100.0)
+    assert abs(s["total_net_pnl"] - (-4.1375)) < 1e-12
+    print("hand ledger next-open: gross -3, fees 0.615, funding -0.5225, net -4.1375")
+
+
+def test_hand_ledger_other_timings():
+    sc = rp.ledger(HAND_BARS, HAND_TARGET, interval="5m", execution="same-close")
+    assert np.allclose(sc["gross_pnl"], [0, 1, 0, -6, 0], atol=1e-12)
+    assert np.allclose(sc["traded_notional"], [0, 101, 0, 306, 210], atol=1e-12)
+    so = rp.ledger(HAND_BARS, HAND_TARGET, interval="5m", execution="signal-open")
+    assert np.allclose(so["gross_pnl"], [1, 1, 3, 0, 0], atol=1e-12)
+    assert np.allclose(so["traded_notional"], [100, 0, 309, 204, 0], atol=1e-12)
+
+
+def test_hand_ledger_inverse():
+    bars = _bars([50000, 50500, 52000], [50500, 52000, 51000])
+    led = rp.ledger(bars, [10, 10, 0], interval="5m", fee_bps=5, inverse=True, contract_value=100)
+    exp_gross = [0, 1000 * (1 / 50500 - 1 / 52000), 1000 * (1 / 52000 - 1 / 51000)]
+    exp_fee = [0, 1000 / 50500 * 5e-4, 0]
+    assert np.allclose(led["gross_pnl"], exp_gross, rtol=0, atol=1e-12)
+    assert np.allclose(led["fee"], exp_fee, rtol=0, atol=1e-12)
+    assert abs(led["gross_pnl"].sum() - 1000 * (1 / 50500 - 1 / 51000)) < 1e-12
+
+
+def test_flat_position_is_zero():
+    led = rp.ledger(HAND_BARS, [0] * 5, interval="5m", fee_bps=10, half_spread_bps=3,
+                    slippage_bps=2, funding=HAND_FUNDING)
+    assert (led[["gross_pnl", "fee", "spread_cost", "slippage_cost", "funding", "net_pnl"]] == 0).all().all()
+
+
+def _random_perp(n=2000, seed=7, phi=0.0, sigma=0.001, rate_mu=5e-5):
+    rng = np.random.default_rng(seed)
+    e = rng.standard_normal(n) * sigma
+    r = np.zeros(n)
+    for i in range(1, n):
+        r[i] = phi * r[i - 1] + e[i]
+    c = 100.0 * np.exp(np.cumsum(r))
+    o = np.concatenate([[100.0], c[:-1]])                       # continuous: open = previous close
+    h, l = np.maximum(o, c) * (1 + 0.0002), np.minimum(o, c) * (1 - 0.0002)
+    bars = _bars(o, c, h, l)
+    bars["volume_notional"] = 5e8
+    known = bars["time"] + pd.Timedelta("5min")
+    on = (known.dt.hour % 8 == 0) & (known.dt.minute == 0)
+    rates = rate_mu + rng.standard_normal(int(on.sum())) * 2e-5
+    funding = pd.DataFrame({"settle_ts": known[on].reset_index(drop=True), "rate": rates,
+                            "mark": c[on.to_numpy()] * (1 + 1e-4)})
+    funding["settle_ts"] = pd.to_datetime(funding["settle_ts"], utc=True)
+    return bars, funding
+
+
+def test_constant_long_is_price_return_minus_funding():
+    bars, funding = _random_perp()
+    cap = 1000.0
+    for sizing in ("fixed-notional", "compound"):
+        led = rp.ledger(bars, np.ones(len(bars)), interval="5m", sizing=sizing, capital=cap, funding=funding)
+        entry = bars["open"].iloc[1]
+        q = cap / entry
+        held = funding["settle_ts"] > bars["time"].iloc[1]
+        paid = (q * funding.loc[held, "mark"] * funding.loc[held, "rate"]).sum()
+        price_ret = bars["close"].iloc[-1] / entry - 1
+        got = led["net_pnl"].sum() / cap
+        exp = price_ret - paid / cap
+        assert abs(got - exp) < 1e-12, (sizing, got, exp)
+    print(f"constant 1x long: price return {price_ret:.6%}, funding paid {paid / cap:.6%} of capital")
+
+
+def test_settlements_from_bars_uses_the_bar_that_ends_at_settlement():
+    t = pd.date_range("2025-05-01 07:50", periods=4, freq="5min", tz="UTC")
+    fb = pd.DataFrame({"time": t, "funding_rate": [1.0, 2.0, 3.0, 4.0]})
+    s = rp.settlements_from_bars(fb, "5m", 8)
+    assert len(s) == 1 and s["settle_ts"].iloc[0] == pd.Timestamp("2025-05-01 08:00", tz="UTC")
+    assert s["rate"].iloc[0] == 2.0  # the bar labelled 07:55, not the one labelled 08:00
+
+
+def test_break_even_cost_is_where_net_crosses_zero():
+    bars, funding = _random_perp(phi=0.3, seed=3)
+    target = np.sign(bars["close"].diff().fillna(0)).to_numpy()
+    curve, info = cs.cost_curve(bars, target, interval="5m", costs_bps=[0, 1, 2],
+                                sizing="units", capital=100.0, funding=funding)
+    be = info["breakeven_cost_bps_per_side"]
+    assert be > 0
+    at_be, _ = cs.cost_curve(bars, target, interval="5m", costs_bps=[be], sizing="units",
+                             capital=100.0, funding=funding)
+    assert abs(at_be["net_pnl"].iloc[0]) < 1e-9
+    slope = curve["net_pnl"].diff().dropna().to_numpy()
+    assert np.allclose(slope, -info["traded_notional"] / 1e4, rtol=1e-9)
+    print(f"toy momentum break-even {be:.4f} bp per side")
+
+
+def test_liquidation_price_matches_isolated_margin_formula():
+    F, L, mmr = 100.0, 10.0, 0.005
+    bars = _bars([100, 100], [100, 100], h=[100, 100], l=[100, 100])
+    led = rp.ledger(bars, [L, L], interval="5m", execution="signal-open", sizing="fixed-notional",
+                    capital=1.0)  # weight 10 of capital 1: 10x
+    r = lc.check(bars, led, 1.0, mmr)
+    assert not r["liquidated"]
+    p_liq = F * (1 - 1 / L) / (1 - mmr)
+    bars2 = _bars([100, 100], [100, 100], h=[100, 100], l=[100, p_liq - 1e-9])
+    led2 = rp.ledger(bars2, [L, L], interval="5m", execution="signal-open", sizing="fixed-notional", capital=1.0)
+    r2 = lc.check(bars2, led2, 1.0, mmr)
+    assert r2["liquidated"] and abs(r2["liquidation_price"] - p_liq) < 1e-9
+    assert not r2["close_crossed"]
+
+
+# ----------------------------------------------------------------------------- planted bugs
+FEE = 1.0  # bp per fill
+
+
+def _user_backtest(bars, target, funding, *, same_bar=False, funding_mode="ok", fees_on_pnl=False):
+    """A vectorised backtest as people write it: hold yesterday's decision, mark close to close."""
+    tgt = pd.Series(target, index=bars.index, dtype=float)
+    held = tgt if same_bar else tgt.shift(1).fillna(0.0)
+    px = bars["close"]
+    gross = (held * px.diff()).fillna(0.0)
+    traded = (held.diff().fillna(held)).abs() * px.shift(1).fillna(bars["open"])
+    fee = FEE / 1e4 * (gross.abs() if fees_on_pnl else traded)
+    known = bars["time"] + pd.Timedelta("5min")
+    f = pd.Series(0.0, index=bars.index)
+    m = known.isin(funding["settle_ts"])
+    fr = funding.set_index("settle_ts")
+    rate = known[m].map(fr["rate"]).to_numpy()
+    mark = known[m].map(fr["mark"]).to_numpy()
+    if funding_mode == "ok":
+        f[m] = -held[m] * mark * rate
+    elif funding_mode == "abs":          # the bug: every position pays
+        f[m] = -held[m].abs() * mark * rate
+    net = gross - fee + f
+    return pd.DataFrame({"time": bars["time"], "pnl": net, "gross": gross, "fee": fee, "funding": f})
+
+
+def _write(tmp_path, bars, target, funding, results, extra=()):
+    b = bars.copy()
+    b["target"] = target
+    b.to_csv(tmp_path / "bars.csv", index=False)
+    funding.to_csv(tmp_path / "funding.csv", index=False)
+    results.to_csv(tmp_path / "results.csv", index=False)
+    out = tmp_path / "audit.json"
+    argv = ["--input", str(tmp_path / "bars.csv"), "--pos-col", "target", "--interval", "5m",
+            "--sizing", "units", "--capital", "1000", "--fee-bps", str(FEE),
+            "--funding", str(tmp_path / "funding.csv"), "--results", str(tmp_path / "results.csv"),
+            "--json", str(out), *extra]
+    assert ab.main(argv) == 0
+    return json.loads(out.read_text())
+
+
+def _status(a, n):
+    return a["checks"][n - 1]["status"]
+
+
+@pytest.fixture(scope="module")
+def market():
+    bars, funding = _random_perp(n=3000, phi=0.3, seed=11, rate_mu=8e-5)
+    target = np.sign(bars["close"].diff().fillna(0)).to_numpy() * 2.0   # momentum, long and short
+    return bars, funding, target
+
+
+CLEAN_FLAGS = ["--trials", "1", "--lookahead-audited", "--oos-start", "2025-01-06", "--lot", "1",
+               "--symbol", "AAA"]
+
+
+def test_clean_control_has_no_fail(tmp_path, market):
+    bars, funding, target = market
+    a = _write(tmp_path, bars, target, funding, _user_backtest(bars, target, funding), CLEAN_FLAGS)
+    assert a["fails"] == 0, [c for c in a["checks"] if c["status"] == "FAIL"]
+    assert _status(a, 1) == "PASS" and _status(a, 4) == "PASS" and _status(a, 5) == "PASS"
+    # with a universe file showing no delistings, every check passes
+    pd.DataFrame({"symbol": ["AAA"], "listed": ["2024-01-01"], "delisted": [None]}).to_csv(
+        tmp_path / "u.csv", index=False)
+    a = _write(tmp_path, bars, target, funding, _user_backtest(bars, target, funding),
+               CLEAN_FLAGS + ["--universe", str(tmp_path / "u.csv")])
+    assert a["verdict"] == "valid as stated", [c for c in a["checks"] if c["status"] != "PASS"]
+    print(f"clean control: {a['verdict']} ({len(a['checks'])} checks)")
+
+
+def test_bug_same_bar_execution(tmp_path, market):
+    bars, funding, target = market
+    a = _write(tmp_path, bars, target, funding, _user_backtest(bars, target, funding, same_bar=True), CLEAN_FLAGS)
+    assert _status(a, 1) == "FAIL" and "same-bar" in a["checks"][0]["evidence"]
+    assert a["verdict"] == "invalid"
+    tv = a["timing_variants"]
+    print(f"same-bar: gross Sharpe as reported {tv['signal-open']['sharpe_gross']:.1f}, "
+          f"next-open {tv['next-open']['sharpe_gross']:.1f}")
+
+
+def test_bug_no_funding(tmp_path, market):
+    bars, funding, target = market
+    a = _write(tmp_path, bars, target, funding, _user_backtest(bars, target, funding, funding_mode="none"),
+               CLEAN_FLAGS)
+    assert _status(a, 5) == "FAIL" and "no funding" in a["checks"][4]["evidence"]
+    # and when the backtest has no funding column at all, the audit still sees it from net PnL
+    res = _user_backtest(bars, target, funding, funding_mode="none").drop(columns=["funding", "gross"])
+    a2 = _write(tmp_path, bars, target, funding, res, CLEAN_FLAGS)
+    assert _status(a2, 5) == "FAIL" and "WITHOUT funding" in a2["checks"][4]["evidence"]
+
+
+def test_bug_wrong_funding_sign_for_shorts(tmp_path, market):
+    bars, funding, target = market
+    a = _write(tmp_path, bars, target, funding, _user_backtest(bars, target, funding, funding_mode="abs"),
+               CLEAN_FLAGS)
+    assert _status(a, 5) == "FAIL" and "shorts" in a["checks"][4]["evidence"]
+
+
+def test_bug_fees_on_pnl(tmp_path, market):
+    bars, funding, target = market
+    a = _write(tmp_path, bars, target, funding, _user_backtest(bars, target, funding, fees_on_pnl=True),
+               CLEAN_FLAGS)
+    assert _status(a, 4) == "FAIL" and "on PnL" in a["checks"][3]["evidence"]
+
+
+def test_bug_liquidation_the_close_never_saw(tmp_path):
+    n = 300
+    c = np.full(n, 100.0)
+    o = c.copy()
+    h, l = c + 0.1, c - 0.1
+    l[150] = 88.0                      # a wick: 12% down and back; close stays at 100
+    bars = _bars(o, c, h, l)
+    bars["volume_notional"] = 1e9
+    target = np.full(n, 10.0)          # 10 units of a 100 price on 100 of capital: 10x long
+    funding = pd.DataFrame({"settle_ts": pd.to_datetime([], utc=True), "rate": [], "mark": []})
+    res = _user_backtest(bars, target, funding)
+    a = _write(tmp_path, bars, target, funding, res,
+               ["--capital", "100", "--mmr", "0.005", *CLEAN_FLAGS])
+    assert _status(a, 6) == "FAIL" and "never crossed" in a["checks"][5]["evidence"]
+    print(f"liquidation at {a['liquidation']['max_leverage']:.0f}x:", a["checks"][5]["evidence"])
+
+
+def test_bug_survivorship(tmp_path, market):
+    bars, funding, target = market
+    syms = ["AAA", "BBB", "CCC", "DDD", "EEE"]
+    pd.DataFrame({"symbol": syms, "listed": ["2024-01-01"] * 5,
+                  "delisted": [None, None, None, "2025-01-03", "2025-01-08"]}).to_csv(tmp_path / "u.csv", index=False)
+    pos = pd.concat([pd.DataFrame({"time": bars["time"], "symbol": s, "target": target}) for s in syms[:3]])
+    pos.to_csv(tmp_path / "pos.csv", index=False)
+    a = _write(tmp_path, bars, target, funding, _user_backtest(bars, target, funding),
+               ["--positions", str(tmp_path / "pos.csv"), "--universe", str(tmp_path / "u.csv"),
+                *CLEAN_FLAGS])
+    assert _status(a, 3) == "FAIL" and "survivorship" in a["checks"][2]["evidence"]
+
+
+def test_six_of_six_and_wrong_annualisation(tmp_path, market):
+    """Summary line for the README; plus the 252-day Sharpe on 5m bars is caught."""
+    bars, funding, target = market
+    res = _user_backtest(bars, target, funding)
+    r = res["pnl"] / 1000.0
+    wrong = float(r.mean() / r.std() * math.sqrt(252))
+    a = _write(tmp_path, bars, target, funding, res, CLEAN_FLAGS + ["--user-sharpe", str(wrong)])
+    assert _status(a, 9) == "FAIL" and "252" in a["checks"][8]["evidence"]
+    print("planted bugs flagged: 6/6 (see the six test_bug_* tests)")
+
+
+# ----------------------------------------------------------------------------- network
+@pytest.mark.network
+def test_constant_long_on_aperiodic_btc_with_binance_settled_funding():
+    import qsio
+    bars = qsio.fetch_aperiodic("ohlcv", sample="btc-5m")
+    fr = pd.read_csv(FIXTURES / "backtest-audit" / "BTCUSDT-fundingRate-2025-05.csv")
+    settle = pd.to_datetime(fr["calc_time"], unit="ms", utc=True).dt.round("1s")
+    dp = qsio.fetch_aperiodic("derivative_price", sample="btc-5m")
+    mark_at = dict(zip(dp["time"] + pd.Timedelta("5min"), dp["mark_price"]))
+    funding = pd.DataFrame({"settle_ts": settle, "rate": fr["last_funding_rate"].astype(float),
+                            "mark": settle.map(mark_at)})
+    funding = funding[funding["mark"].notna()]
+    cap = 100_000.0
+    led = rp.ledger(bars, np.ones(len(bars)), interval="5m", sizing="fixed-notional", capital=cap,
+                    funding=funding)
+    entry = bars["open"].iloc[1]
+    q = cap / entry
+    held = funding["settle_ts"] > bars["time"].iloc[1]
+    paid = float((q * funding.loc[held, "mark"] * funding.loc[held, "rate"]).sum() / cap)
+    price_ret = float(bars["close"].iloc[-1] / entry - 1)
+    got = float(led["net_pnl"].sum() / cap)
+    assert abs(got - (price_ret - paid)) < 1e-9
+    print("identity holds to 1e-9")
+    print(f"BTC May 2025, 1x long from {bars['time'].iloc[1]}: price return {price_ret:.4%}, "
+          f"funding paid {paid:.4%} at {int(held.sum())} settlements, total {got:.4%}")
+
+
+@pytest.mark.network
+def test_demo_worked_example(capsys):
+    """The numbers quoted in SKILL.md's worked example."""
+    bars, target, funding, user, prov = ab.demo_inputs()
+    args = ab.build_parser().parse_args(["--demo"])
+    args.costs = [0.0, 5.0]
+    args.interval, args.sizing, args.capital, args.fee_bps = "5m", "compound", 100_000.0, 5.0
+    args.spread_col, args.mmr, args.symbol = "spread_bps_avg", 0.0, "BTCUSDT"
+    hs = bars["spread_bps_avg"].to_numpy(float) / 2
+    a = ab.audit(args, bars, target, funding, hs, prov, user)
+    s, tv, cc = a["recomputed"], a["timing_variants"], a["cost_curve"]
+    st = {c["n"]: c["status"] for c in a["checks"]}
+    assert a["verdict"] == "invalid" and st[1] == st[4] == st[5] == "FAIL"
+    assert tv["signal-open"]["sharpe_gross"] > 100 > 0 > tv["next-open"]["sharpe_gross"]
+    assert s["fills"] == 4098 and a["breakeven"]["breakeven_cost_bps_per_side"] < 0
+    with capsys.disabled():
+        print(f"\nDEMO naive same-bar gross Sharpe {tv['signal-open']['sharpe_gross']:.1f}; "
+              f"next-open gross Sharpe {tv['next-open']['sharpe_gross']:.2f}; "
+              f"zero-cost total return {cc[0]['total_return']:.2%} (Sharpe {cc[0]['sharpe_net']:.2f}); "
+              f"net at 5 bp + half spread + funding {s['total_return_net']:.2%} (Sharpe {s['sharpe_net']:.2f}); "
+              f"fills {s['fills']}; settlements held {s['settlements_held']}; funding {s['total_funding']:.2f} "
+              f"on 100,000; fees {s['total_fee']:.2f}; spread {s['total_spread_cost']:.2f}; "
+              f"break-even {a['breakeven']['breakeven_cost_bps_per_side']:.2f} bp per side; "
+              f"one more bar of delay {a['delayed_one_bar_sharpe_gross']:.2f}")

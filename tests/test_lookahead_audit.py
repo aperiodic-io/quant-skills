@@ -1,0 +1,220 @@
+"""Known-answer tests for lookahead-audit (truncation_test.py, scan_lookahead.py).
+
+Planted leaks (centred rolling mean, full-sample z-score, shift(-1), backward fill, a centred
+convolution) must all fail the truncation test; trailing look-alikes must pass. The static scan
+must find every planted pattern in a fixture and stay quiet on clean look-alikes.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import textwrap
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+from scipy.stats import spearmanr
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "plugins" / "quant-foundations" / "skills" / "lookahead-audit" / "scripts"
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+tt, sc = _load("truncation_test"), _load("scan_lookahead")
+
+
+def bars(n=3000, seed=0):
+    rng = np.random.default_rng(seed)
+    return pd.DataFrame({"time": pd.date_range("2025-05-01", periods=n, freq="5min", tz="UTC"),
+                         "close": 100 * np.exp(np.cumsum(rng.normal(0, 1e-3, n))),
+                         "flow": rng.normal(0, 1, n).cumsum() * 0.1 + rng.normal(0, 1, n)})
+
+
+FEATURES = textwrap.dedent('''
+    import numpy as np, pandas as pd
+
+    def leaky(df):
+        x = df["flow"]
+        return pd.DataFrame({
+            "centred_mean": df["close"].rolling(21, center=True).mean(),
+            "z_full": (x - x.mean()) / x.std(),
+            "next_close": df["close"].shift(-1),
+            "flow_bfill": x.where(df.index % 3 != 0).bfill(),
+            "convolved": pd.Series(np.convolve(x, np.ones(9) / 9, mode="same"), index=df.index),
+        })
+
+    def clean(df):
+        x = df["flow"]
+        return pd.DataFrame({
+            "z_trailing": (x - x.rolling(100).mean()) / x.rolling(100).std(),
+            "z_trailing_shifted": ((x - x.rolling(100).mean()) / x.rolling(100).std()).shift(1),
+            "lag1": df["close"].shift(1),
+            "ewm": x.ewm(span=20).mean(),
+            "expanding_mean": x.expanding().mean(),
+            "ret": df["close"].pct_change(),
+            "flow_ffill": x.where(df.index % 3 != 0).ffill(),
+            "rank_168": x.rolling(168).rank(pct=True),
+        })
+
+    def both(df):
+        return pd.concat([leaky(df), clean(df)], axis=1)
+''')
+
+
+@pytest.fixture()
+def feats(tmp_path):
+    f = tmp_path / "feats.py"
+    f.write_text(FEATURES)
+    return f
+
+
+def test_planted_leaks_fail_and_clean_features_pass(feats):
+    func = tt.load_function(f"{feats}:both")
+    res = tt.truncation_test(func, bars())
+    leaks = sorted(c for c, r in res["columns"].items() if r["leaks"])
+    print("\n" + tt.report(res))
+    assert leaks == sorted(["centred_mean", "z_full", "next_close", "flow_bfill", "convolved"])
+    assert "full-sample" in res["columns"]["z_full"]["shape"]
+    assert "last 10 rows" in res["columns"]["centred_mean"]["shape"]
+    assert "last row before" in res["columns"]["next_close"]["shape"]
+
+
+def test_cli_exit_codes_and_json(feats, tmp_path):
+    data = tmp_path / "bars.parquet"
+    bars().to_parquet(data)
+    out = tmp_path / "res.json"
+    assert tt.main(["--input", str(data), "--feature", f"{feats}:leaky", "--json", str(out)]) == 1
+    assert json.loads(out.read_text())["columns"]["z_full"]["leaks"] is True
+    assert tt.main(["--input", str(data), "--feature", f"{feats}:clean"]) == 0
+
+
+def test_wrong_shape_and_nondeterminism_are_explained(tmp_path):
+    f = tmp_path / "bad.py"
+    f.write_text("import numpy as np\n"
+                 "def drops(df): return df['close'].pct_change().dropna()\n"
+                 "def noisy(df): return df['close'] * np.random.rand(len(df))\n")
+    with pytest.raises(SystemExit, match="one row per input row"):
+        tt.truncation_test(tt.load_function(f"{f}:drops"), bars(300))
+    with pytest.raises(SystemExit, match="not deterministic"):
+        tt.truncation_test(tt.load_function(f"{f}:noisy"), bars(300))
+
+
+def test_centred_window_shows_predictability_on_pure_noise():
+    """The demo in SKILL.md: a random walk has no edge, yet a centred window 'predicts' it."""
+    df = bars(20000, seed=1)
+    c = df["close"]
+    nxt = c.pct_change().shift(-1)
+    centred = c - c.rolling(21, center=True).mean()
+    trailing = c - c.rolling(21).mean()
+    ic_c = spearmanr(centred, nxt, nan_policy="omit").statistic
+    ic_t = spearmanr(trailing, nxt, nan_policy="omit").statistic
+    print(f"\nrandom walk, 20,000 bars: next-bar rank IC of close minus its 21-bar mean: centred {ic_c:.2f}, "
+          f"trailing {ic_t:.2f}")
+    assert ic_c < -0.2 and abs(ic_t) < 0.03
+
+
+# ---------------------------------------------------------------- static scan
+
+PLANTED = textwrap.dedent('''
+    df["f1"] = df["x"].shift(-1)
+    df["f2"] = df["x"].rolling(20, center=True).mean()
+    df["f3"] = df["x"].bfill()
+    df["f4"] = df["x"].fillna(method="bfill")
+    df["z"] = (df["x"] - df["x"].mean()) / df["x"].std()
+    df["z2"] = zscore(df["x"])
+    X = StandardScaler().fit_transform(features)
+    hourly = df.resample("1h", label="right", closed="right").last()
+    j = pd.merge_asof(bars, funding, on="time",
+                      direction="nearest")
+    df["bucket"] = pd.qcut(df["x"], 5, labels=False)
+    df["pnl"] = df["signal"] * df["ret"]
+    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.3)
+    df["f5"] = df["x"].interpolate()
+    df = df.fillna(df.mean())
+    j2 = pd.merge_asof(bars_5m, oi_1h, on="time")
+''').strip().splitlines()
+
+CLEAN = textwrap.dedent('''
+    df["c1"] = df["x"].shift(1)
+    df["c2"] = df["x"].rolling(20).mean()
+    df["c3"] = df["x"].rolling(20, center=False).mean()
+    df["c4"] = df["x"].ffill()
+    df["c5"] = (df["x"] - df["x"].rolling(100).mean()) / df["x"].rolling(100).std()
+    df["c6"] = df["x"].expanding().mean()
+    hourly = df.resample("1h", label="left", closed="left").last()
+    j = pd.merge_asof(bars, quotes, left_on="known_at", right_on="ts_recv", direction="backward")
+    pnl = df["position"].shift(1) * df["ret"]
+    scaler = StandardScaler().fit(X_train)
+    X_tr, X_te, y_tr, y_te = train_test_split(X, y, shuffle=False)
+    df["fwd_ret"] = df["close"].shift(-12) / df["close"] - 1
+    cv = KFold(n_splits=5, shuffle=False)
+    df["c7"] = df["x"].fillna(0)
+    pnl = pos * fwd_ret
+''').strip().splitlines()
+
+
+def test_static_scan_recall_and_precision():
+    hits = {f["line"] for f in sc.scan_code("\n".join(PLANTED), "planted.py") if f["severity"] in ("leak", "check")}
+    # the merge_asof on lines 9-10 is one planted leak reported on its first line
+    planted_lines = [i for i in range(1, len(PLANTED) + 1) if i != 10]
+    recall = sum(i in hits for i in planted_lines)
+    false_pos = [f for f in sc.scan_code("\n".join(CLEAN), "clean.py") if f["severity"] in ("leak", "check")]
+    print(f"\nstatic scan: {recall} of {len(planted_lines)} planted leaks found; {len(false_pos)} findings on "
+          f"{len(CLEAN)} clean look-alikes")
+    assert recall == len(planted_lines)
+    assert len(false_pos) <= 1, false_pos
+    labels = [f for f in sc.scan_code("\n".join(CLEAN), "clean.py") if f["severity"] == "label"]
+    assert len(labels) == 1 and "fwd_ret" in labels[0]["code"]
+
+
+def test_scan_reads_notebooks_and_ignores_comments(tmp_path):
+    nb = {"cells": [{"cell_type": "markdown", "source": ["x.shift(-1) in prose"]},
+                    {"cell_type": "code", "source": ["# df['a'] = x.shift(-1)\n", "df['b'] = x.rolling(5, center=True).mean()\n"]}],
+          "metadata": {}, "nbformat": 4, "nbformat_minor": 5}
+    p = tmp_path / "nb.ipynb"
+    p.write_text(json.dumps(nb))
+    assert sc.main([str(p)]) == 1
+    found = sc.scan_code(sc.read_code(p), str(p))
+    assert [f["rule"] for f in found] == ["centred-window"]
+
+
+# ---------------------------------------------------------------- the eval cases' known answers
+
+EVALS = ROOT / "plugins" / "quant-foundations" / "evals"
+
+
+def test_eval_centred_filter_only_flow_smooth_leaks(tmp_path):
+    prompt = (EVALS / "lookahead-audit--centred-filter" / "prompt.md").read_text()
+    module = prompt.split("```python\n")[1].split("```")[0]
+    (tmp_path / "features.py").write_text(module)
+    rng = np.random.default_rng(5)
+    n = 3000
+    df = pd.DataFrame({"time": pd.date_range("2025-03-01", periods=n, freq="1h", tz="UTC"),
+                       "close": 60000 * np.exp(np.cumsum(rng.normal(0, 4e-3, n))),
+                       "flow": rng.normal(0, 1, n)})
+    res = tt.truncation_test(tt.load_function(f"{tmp_path / 'features.py'}:make_features"), df)
+    assert [c for c, r in res["columns"].items() if r["leaks"]] == ["flow_smooth"]
+    assert sc.scan_code(module, "features.py") == []  # the static scan does not see it
+
+
+def test_eval_zscore_data_full_sample_inflates_sharpe():
+    df = pd.read_csv(EVALS / "lookahead-audit--zscore-backtest" / "data" / "perp_1h_flow.csv")
+    r, x = df["close"].pct_change(), df["flow"]
+
+    def sharpe(z):
+        pos = pd.Series(np.where(z > 1, 1, np.where(z < -1, -1, 0)), index=df.index)
+        pnl = (pos.shift(1) * r).dropna()
+        return pnl.mean() / pnl.std() * np.sqrt(8760)
+    full = sharpe((x - x.mean()) / x.std())
+    trail = sharpe((x - x.rolling(168).mean()) / x.rolling(168).std())
+    print(f"\nz-score eval data: Sharpe with full-sample z {full:.1f}, with 168-hour trailing z {trail:.1f}")
+    assert full > trail + 5

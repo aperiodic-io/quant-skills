@@ -1,0 +1,41 @@
+name: ci
+
+# G0 (static) and G1 (known answers) on every pull request: free, offline, no model calls.
+# G3 (with/without-skill evals) costs money and runs by hand at release: see CONTRIBUTING.md.
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: G0 static checks
+        run: python3 tools/check.py
+
+  known-answers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false  # one Python version failing must not hide the others' results
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install the pinned test set
+        run: pip install -r requirements-test.txt
+      - name: G1 known-answer tests (offline; network demos are skipped)
+        run: pytest -q -m "not network"

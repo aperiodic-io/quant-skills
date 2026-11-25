@@ -1,0 +1,233 @@
+"""Known answers for performance-metrics (plugins/quant-foundations/skills/performance-metrics).
+
+Offline: identities, Lo (2002) eta, the Sharpe interval's coverage, agreement with quantstats and
+empyrical once they get the right periods, and the library traps the skill warns about.
+Network (-m network): domain check 1.8 on Aperiodic's free BTC 5m sample, and the NVDA 1h
+weekday/weekend split. Run with -s to see the printed numbers the SKILL.md quotes.
+"""
+import json
+import math
+import warnings
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import metrics
+import qsio
+
+warnings.filterwarnings("ignore")
+
+
+def _daily(n=730, seed=5, mu=0.0015, sd=0.02):
+    rng = np.random.default_rng(seed)
+    idx = pd.date_range("2023-01-01", periods=n, freq="D", tz="UTC")
+    return pd.Series(rng.normal(mu, sd, n), index=idx)
+
+
+# ----------------------------------------------------------------------------- annualisation
+def test_periods_per_year_24_7_and_equity():
+    got = {i: qsio.periods_per_year(i) for i in ("5m", "1h", "1d")}
+    print("periods per year, 24/7:", got, "| equity 1d:", qsio.periods_per_year("1d", "equity"))
+    assert got == {"5m": 105120, "1h": 8760, "1d": 365}
+    assert qsio.periods_per_year("1d", "equity") == 252
+    print("252 on 5m bars understates Sharpe by sqrt(105120/252) =", round(math.sqrt(105120 / 252), 1),
+          f"x; on daily crypto by sqrt(365/252) = {math.sqrt(365 / 252):.2f}")
+    assert round(math.sqrt(105120 / 252), 1) == 20.4 and round(math.sqrt(365 / 252), 2) == 1.20
+
+
+def test_interval_inferred_and_mismatch_refused():
+    t = pd.Series(pd.date_range("2025-05-01", periods=100, freq="5min", tz="UTC"))
+    ppy, sec, how = metrics.resolve_periods(t)
+    assert (ppy, sec) == (105120, 300) and "24/7" in how
+    with pytest.raises(SystemExit, match="spaced"):
+        metrics.resolve_periods(t, interval="1h")
+    with pytest.raises(SystemExit, match="interval"):
+        metrics.resolve_periods(None)
+
+
+def test_equity_series_on_24_7_calendar_is_flagged():
+    idx = pd.bdate_range("2023-01-02", periods=300, tz="UTC")  # weekdays only
+    r = np.random.default_rng(0).normal(0, 0.01, 300)
+    res = metrics.compute(r, 365, times=pd.Series(idx), interval_seconds=86400)
+    assert any("weekend" in w for w in res["warnings"])
+    assert any("span" in w for w in res["warnings"])  # 300 obs at 365/yr is not 420 calendar days
+
+
+# ----------------------------------------------------------------------------- identities
+def test_constant_returns_exact():
+    r = np.full(730, 0.001)
+    res = metrics.compute(r, 365)
+    assert res["total_return"] == pytest.approx(1.001 ** 730 - 1, rel=1e-12)
+    assert res["cagr"] == pytest.approx(1.001 ** 365 - 1, rel=1e-12)
+    assert res["max_drawdown"] == 0.0 and res["longest_underwater_periods"] == 0
+    assert res["volatility_annual"] == pytest.approx(0.0, abs=1e-15)
+
+
+def test_hand_built_drawdown_path():
+    r = np.array([0.1, -0.2, 0.05, 0.1, 0.2, -0.1])
+    dd = metrics.drawdowns(r)
+    # equity 1, 1.1, 0.88, 0.924, 1.0164, 1.21968, 1.097712
+    assert dd["max_drawdown"] == pytest.approx(0.88 / 1.1 - 1, abs=1e-15)
+    assert (dd["peak_index"], dd["trough_index"], dd["recovery_index"]) == (1, 2, 5)
+    assert dd["longest_underwater_periods"] == 4 and not dd["longest_underwater_ongoing"]
+    first_loss = metrics.drawdowns(np.array([-0.1, 0.0, 0.0]))
+    assert first_loss["max_drawdown"] == pytest.approx(-0.1)  # a first-period loss counts
+    assert first_loss["longest_underwater_ongoing"]
+
+
+def test_cagr_refused_under_a_year_reported_after():
+    r = _daily(30).to_numpy()
+    res = metrics.compute(r, 365)
+    assert res["cagr"] is None and "not annualised" in res["cagr_note"]
+    assert metrics.compute(_daily(365).to_numpy(), 365)["cagr"] is not None
+
+
+# ----------------------------------------------------------------------------- Lo (2002)
+def test_lo_eta_ar1_known_answer_and_simulation():
+    from scipy.signal import lfilter
+    eta = metrics.lo_eta_ar1(12, 0.2)
+    print(f"Lo eta(12), AR(1) rho = 0.2: {eta:.3f} vs sqrt(12) = {math.sqrt(12):.3f}; "
+          f"sqrt scaling overstates the annual Sharpe by {math.sqrt(12) / eta - 1:.0%}")
+    assert round(eta, 3) == 2.879
+    assert round(math.sqrt(12) / eta - 1, 2) == 0.20
+    rng = np.random.default_rng(0)
+    rho, n = 0.2, 12 * 200_000
+    x = lfilter([1.0], [1.0, -rho], rng.normal(0, 0.04 * math.sqrt(1 - rho ** 2), n)) + 0.01
+    y = x.reshape(-1, 12).sum(1)
+    sim = (y.mean() / y.std()) / (x.mean() / x.std())
+    print(f"simulated SR(12)/SR(1) over {n:,} draws: {sim:.3f}")
+    assert abs(sim - eta) < 0.01
+    assert metrics.lo_eta(12, []) == pytest.approx(math.sqrt(12))
+
+
+def test_monthly_returns_snap_to_12_and_lo_adjustment_bites():
+    """Calendar months are 28-31 days apart: 12 a year, not 365/31. The eval case
+    performance-metrics--smoothed-monthly uses this series (AR(1) 0.5, smoothed returns)."""
+    from scipy.signal import lfilter
+    t = pd.Series(pd.date_range("2015-01-31", periods=120, freq="ME", tz="UTC"))
+    ppy, _, how = metrics.resolve_periods(t)
+    assert ppy == 12 and "monthly" in how
+    rng = np.random.default_rng(11)
+    r = 0.006 + lfilter([1.0], [1.0, -0.5], rng.normal(0, 0.02, 120)) * np.sqrt(0.75)
+    res = metrics.compute(r, 12)
+    print(f"smoothed monthly fund: sqrt(12) Sharpe {res['sharpe_annual']:.2f}, Lo-adjusted "
+          f"{res['sharpe_annual_lo']:.2f}, lag-1 autocorrelation {res['acf'][0]:.2f}")
+    assert res["autocorrelation_significant"] and res["sharpe_if_252"] is None
+    assert round(res["sharpe_annual"], 2) == 1.40 and round(res["sharpe_annual_lo"], 2) == 0.90
+
+
+# ----------------------------------------------------------------------------- Sharpe interval
+def test_sharpe_interval_coverage_normal():
+    rng = np.random.default_rng(3)
+    true_sr, T, reps = 0.1, 500, 2000
+    x = rng.normal(true_sr * 0.01, 0.01, (reps, T))
+    sr = x.mean(1) / x.std(1, ddof=1)
+    se = np.array([metrics.sharpe_se(s, T) for s in sr])
+    cover = np.mean(np.abs(sr - true_sr) <= 1.959964 * se)
+    print(f"95% Sharpe interval coverage over {reps} normal samples of {T}: {cover:.3f}")
+    assert 0.93 <= cover <= 0.97
+
+
+# ----------------------------------------------------------------------------- libraries
+def test_agrees_with_quantstats_and_empyrical_given_the_periods():
+    s = _daily()
+    for ppy, rf in ((365, 0.0), (365, 0.04), (105120, 0.0)):
+        chk = metrics.library_check(s.to_numpy(), ppy, rf=rf, times=s.index)
+        print(f"ppy {ppy}, rf {rf}: max |diff| vs libraries", chk["max_abs_diff"])
+        assert set(chk["max_abs_diff"]) == {"quantstats", "empyrical"}
+        assert max(chk["max_abs_diff"].values()) < 1e-9
+
+
+def test_library_defaults_are_equity_defaults():
+    import empyrical as ep
+    import quantstats as qs
+    s = _daily()
+    ours = metrics.compute(s.to_numpy(), 365)
+    qs_default, ep_default = qs.stats.sharpe(s), ep.sharpe_ratio(s.values)
+    print(f"daily crypto: Sharpe {ours['sharpe_annual']:.4f} at 365; quantstats default {qs_default:.4f}, "
+          f"empyrical default {ep_default:.4f}")
+    assert qs_default == pytest.approx(ours["sharpe_annual"] * math.sqrt(252 / 365), rel=1e-12)
+    assert ep_default == pytest.approx(qs_default, rel=1e-12)
+
+
+def test_empyrical_risk_free_is_per_period():
+    import empyrical as ep
+    s = _daily()
+    wrong = ep.sharpe_ratio(s.values, risk_free=0.04, annualization=365)
+    right = ep.sharpe_ratio(s.values, risk_free=1.04 ** (1 / 365) - 1, annualization=365)
+    ours = metrics.compute(s.to_numpy(), 365, rf=0.04)["sharpe_annual"]
+    print(f"empyrical risk_free=0.04 (annual passed as per-period): {wrong:.1f}; per-period rf: {right:.2f}")
+    assert right == pytest.approx(ours, rel=1e-12) and round(right, 2) == 1.09
+    assert round(wrong, 1) == -37.2
+
+
+def test_sortino_over_all_periods_not_losers_only():
+    s = _daily()
+    r = s.to_numpy()
+    ours = metrics.compute(r, 365)["sortino_annual"]
+    wrong = r.mean() / r[r < 0].std(ddof=1) * math.sqrt(365)
+    print(f"Sortino, downside deviation over all periods: {ours:.2f}; std of the losing days only: {wrong:.2f}")
+    assert round(ours, 2) == 1.78 and round(wrong, 2) == 2.07
+
+
+def test_tearsheet_uses_the_periods(tmp_path):
+    rng = np.random.default_rng(42)
+    idx = pd.date_range("2025-05-01", periods=8640, freq="5min", tz="UTC")
+    r = rng.normal(1.5e-5, 1.2e-3, len(idx))
+    out = metrics.tearsheet(r, 105120, str(tmp_path / "t.html"), times=idx)
+    html = open(out).read()
+    want = metrics.compute(r, 105120)["sharpe_annual"]
+    print(f"tearsheet Sharpe cell for 30 days of seeded 5m returns: {want:.2f} (252 would print "
+          f"{want * math.sqrt(252 / 105120):.2f})")
+    assert f"Sharpe</td><td>{want:.2f}</td>" in html
+
+
+def test_cli_end_to_end(tmp_path, capsys):
+    s = _daily(800)
+    f = tmp_path / "rets.csv"
+    pd.DataFrame({"time": s.index, "ret": s.values}).to_csv(f, index=False)
+    res = metrics.main(["--input", str(f), "--json", str(tmp_path / "o.json"), "--bootstrap", "200"])
+    md = capsys.readouterr().out
+    assert "365 periods a year" in md and "Not 252" not in md
+    assert res["periods_per_year"] == 365 and res["cagr"] is not None
+    lo, hi = res["sharpe_ci95_annual_bootstrap"]
+    assert lo < res["sharpe_annual"] < hi
+    assert json.loads((tmp_path / "o.json").read_text())["n_returns"] == 800
+
+
+# ----------------------------------------------------------------------------- network demos
+@pytest.mark.network
+def test_btc_5m_free_sample_domain_check_1_8(capsys):
+    import quantstats as qs
+    res = metrics.main(["--source", "aperiodic", "--sample", "btc-5m", "--bootstrap", "0"])
+    capsys.readouterr()
+    df = qsio.fetch_aperiodic("ohlcv", sample="btc-5m")
+    r = df.set_index("time")["close"].pct_change().dropna()
+    default = qs.stats.sharpe(r)
+    print(f"BTC 5m May 2025 buy and hold (ohlcv close): Sharpe {res['sharpe_annual']:.2f} at 105,120 vs "
+          f"{default:.2f} at quantstats' default 252; vol {res['volatility_annual']:.0%} vs "
+          f"{qs.stats.volatility(r):.1%}; one-month CAGR if annualised {qs.stats.cagr(r, periods=105120):.0%}; "
+          f"95% CI [{res['sharpe_ci95_annual'][0]:.2f}, {res['sharpe_ci95_annual'][1]:.2f}]; "
+          f"PSR {res['psr_vs_0']:.3f}; MinTRL {res['min_trl_days']:.0f} days")
+    assert [round(x, 2) for x in res["sharpe_ci95_annual"]] == [-3.24, 10.21]
+    assert round(res["psr_vs_0"], 3) == 0.845 and round(res["min_trl_days"]) == 81
+    assert res["periods_per_year"] == 105120 and res["cagr"] is None
+    assert round(res["sharpe_annual"], 2) == 3.48 and round(default, 2) == 0.17
+    assert round(res["volatility_annual"], 2) == 0.37 and round(qs.stats.volatility(r), 3) == 0.018
+    assert round(qs.stats.cagr(r, periods=105120), 2) == 2.41
+    # domain.md 1.8 used derivative_price.last_price: 3.47
+    lp = qsio.fetch_aperiodic("derivative_price", sample="btc-5m").set_index("time")["last_price"].pct_change().dropna()
+    print(f"same on derivative_price.last_price (domain check 1.8): {qs.stats.sharpe(lp, periods=105120):.2f}")
+    assert round(qs.stats.sharpe(lp, periods=105120), 2) == 3.47
+
+
+@pytest.mark.network
+def test_nvda_1h_weekend_vol_split(capsys):
+    res = metrics.main(["--source", "aperiodic", "--sample", "nvda-1h", "--split-weekend", "--bootstrap", "0"])
+    capsys.readouterr()
+    b = res["by_session"]
+    print(f"NVDA perp 1h July 2026: weekday vol {b['weekday_vol_annual']:.0%}, weekend "
+          f"{b['weekend_vol_annual']:.0%}, ratio {b['weekend_to_weekday_vol']:.2f}")
+    assert res["periods_per_year"] == 8760
+    assert round(b["weekend_to_weekday_vol"], 2) == 0.23
