@@ -97,7 +97,9 @@ BTC-USDT perp, Binance, 5m, May 2025 (`ohlcv`, `flow`, `l1_liquidity`, `funding`
   -87.94% (Sharpe -91.29). Fees computed as a share of PnL are tiny and track |PnL|; check 4
   catches the pattern.
 - **Funding: positive rate means longs pay shorts.** Payment = quantity x mark price x rate, at
-  each settlement, for the position held in the bar that ENDS at the settlement. A short receives
+  each settlement, for the position held in the bar that ENDS at the settlement. On left-labelled
+  bars that bar is stamped one interval before the settlement, and a fill at its close happens AT
+  the settlement: a position opened there misses it, one closed there collects it. A short receives
   when the rate is positive; `-abs(position) * rate` charges it instead (check 5 flags this).
   Intervals differ by venue and change over time: use the venue's settled history, not a
   constant. Identity the tests hold to 1e-9 on real data: a constant 1x long on BTC in May 2025

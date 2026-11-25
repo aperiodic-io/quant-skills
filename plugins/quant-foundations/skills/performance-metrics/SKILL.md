@@ -80,8 +80,11 @@ it on Aperiodic's free sample (no key, no signup; this repository is published b
   always pass the periods.
 - **A one-month CAGR is not a statistic.** The same BTC month annualises to a CAGR of 241%. The
   quantstats tearsheet prints it anyway; say so when you share one.
-- **CAGR in quantstats and empyrical counts observations** (years = n / periods). Wrong periods,
-  or missing bars, give a wrong CAGR; the script warns when the timestamps span a different time.
+- **CAGR in quantstats and empyrical counts observations** (years = n / periods), and so does the
+  script's. Wrong periods, or missing bars, give a wrong CAGR; the script warns when the
+  timestamps span a different time. Then take the years from the dates, or reindex to the full
+  calendar with 0 where the strategy was flat. NaN rows do not help quantstats 0.0.86 (its
+  `count()` skips them); empyrical 0.7.3 counts them (`len`).
 - **empyrical's `risk_free` is per period.** Passing an annual 0.04 to daily returns gave a
   Sharpe of -37.2 instead of 1.09. quantstats' `rf` is annual.
 - **Sortino uses the downside deviation over all periods**, sqrt(mean(min(r - MAR, 0)^2)). The

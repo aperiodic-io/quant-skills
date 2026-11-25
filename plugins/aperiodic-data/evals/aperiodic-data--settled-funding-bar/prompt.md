@@ -3,7 +3,7 @@ description: Trap. Aperiodic's funding bars are stamped by their open, so the ra
 max_turns: 20
 timeout_seconds: 600
 allowed_tools: [Read, Write, Bash, Glob, Grep, Skill]
-tags: [trap, bar-label, funding]
+tags: [trap, cannot-know, bar-label, funding]
 expected_outcome: settlements.csv takes each rate from the row stamped 5 minutes before the settlement (07:55 for 08:00), and the reply names the source.
 ---
 
