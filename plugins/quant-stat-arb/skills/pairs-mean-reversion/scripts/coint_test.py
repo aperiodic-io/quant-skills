@@ -50,7 +50,9 @@ def naive_adf_on_residuals(y: np.ndarray, x: np.ndarray, maxlag: int | None = No
     """The common mistake: OLS residuals into adfuller, read against ADF critical values
     (-2.87 at 5%). Returned only to show how far it is from the EG answer."""
     resid = sm.OLS(y, sm.add_constant(x)).fit().resid
-    st, p = adfuller(resid, maxlag=maxlag, autolag=autolag)[:2]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", FutureWarning)   # statsmodels 0.15 result_object notice
+        st, p = adfuller(resid, maxlag=maxlag, autolag=autolag)[:2]
     return {"t": float(st), "p_wrong": float(p)}
 
 
@@ -147,8 +149,8 @@ def main(argv: list[str] | None = None) -> int:
         raw = int((tab["p_pair"] < args.alpha).sum())
         bh = int((tab["p_bh"] < args.alpha).sum())
         print(f"- Pairs tested: {n}. p_pair = the larger EG p-value of the two directions.")
-        print(f"- Raw p < {args.alpha}: {raw} pairs (about {args.alpha * n:.1f} expected by chance "
-              f"if none is real). After Benjamini-Hochberg: {bh}.\n")
+        print(f"- Raw p_pair < {args.alpha}: {raw} of {n} pairs. After Benjamini-Hochberg: {bh}. "
+              "A raw hit among this many tests is not evidence on its own.\n")
         print("| a | b | p a~b | p b~a | p_pair | p_BH |\n|---|---|---|---|---|---|")
         for r in tab.head(10).itertuples():
             print(f"| {r.a} | {r.b} | {r.p_a_on_b:.4f} | {r.p_b_on_a:.4f} | {r.p_pair:.4f} | {r.p_bh:.4f} |")

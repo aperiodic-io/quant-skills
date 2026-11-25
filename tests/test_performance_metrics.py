@@ -101,6 +101,22 @@ def test_lo_eta_ar1_known_answer_and_simulation():
     assert metrics.lo_eta(12, []) == pytest.approx(math.sqrt(12))
 
 
+def test_monthly_returns_snap_to_12_and_lo_adjustment_bites():
+    """Calendar months are 28-31 days apart: 12 a year, not 365/31. The eval case
+    performance-metrics--smoothed-monthly uses this series (AR(1) 0.5, smoothed returns)."""
+    from scipy.signal import lfilter
+    t = pd.Series(pd.date_range("2015-01-31", periods=120, freq="ME", tz="UTC"))
+    ppy, _, how = metrics.resolve_periods(t)
+    assert ppy == 12 and "monthly" in how
+    rng = np.random.default_rng(11)
+    r = 0.006 + lfilter([1.0], [1.0, -0.5], rng.normal(0, 0.02, 120)) * np.sqrt(0.75)
+    res = metrics.compute(r, 12)
+    print(f"smoothed monthly fund: sqrt(12) Sharpe {res['sharpe_annual']:.2f}, Lo-adjusted "
+          f"{res['sharpe_annual_lo']:.2f}, lag-1 autocorrelation {res['acf'][0]:.2f}")
+    assert res["autocorrelation_significant"] and res["sharpe_if_252"] is None
+    assert round(res["sharpe_annual"], 2) == 1.40 and round(res["sharpe_annual_lo"], 2) == 0.90
+
+
 # ----------------------------------------------------------------------------- Sharpe interval
 def test_sharpe_interval_coverage_normal():
     rng = np.random.default_rng(3)

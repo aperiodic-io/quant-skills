@@ -107,7 +107,8 @@ def check_skill(skill_dir: Path, plugin_dir: Path, seen: dict[str, Path]) -> Non
     # Aperiodic disclosure: a skill that touches it says so, and says how to swap it out.
     touches = any(
         re.search(r"aperiodic", p.read_text(encoding="utf-8", errors="ignore"), re.I)
-        for p in skill_dir.rglob("*") if p.is_file() and p.suffix in TEXT_EXT
+        for p in skill_dir.rglob("*")
+        if p.is_file() and p.suffix in TEXT_EXT and "__pycache__" not in p.parts
     )
     if touches:
         if not re.search(r"Aperiodic", body):
@@ -144,7 +145,7 @@ def check_plugin(plugin_dir: Path, seen: dict[str, Path]) -> None:
     if not (plugin_dir / "LICENSE").exists():
         err(plugin_dir, "no LICENSE (directory rule: each plugin folder is self-contained)")
     for p in plugin_dir.rglob("*"):
-        if not p.is_file() or "results" in p.parts:
+        if not p.is_file() or "results" in p.parts or "__pycache__" in p.parts:
             continue
         if p.suffix == ".parquet":
             err(p, "parquet inside a plugin folder; move fixtures to tests/fixtures/")

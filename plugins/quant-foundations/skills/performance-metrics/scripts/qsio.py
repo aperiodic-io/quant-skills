@@ -44,8 +44,10 @@ FREE_SAMPLES = {
 
 INTERVAL_SECONDS = {
     "1s": 1, "15s": 15, "30s": 30, "1m": 60, "5m": 300, "15m": 900, "30m": 1800,
-    "1h": 3600, "4h": 14400, "8h": 28800, "1d": 86400, "1w": 604800,
+    "1h": 3600, "4h": 14400, "8h": 28800, "1d": 86400, "1w": 604800, "1mo": 2629746,
 }
+# Calendar periods whose count per year does not depend on the market's hours.
+_FIXED_PER_YEAR = {"1w": 52.0, "1mo": 12.0}
 
 _DERIVATIVE = {"basis", "funding", "open_interest", "derivative_price"}
 _CACHE = Path(os.environ.get("QUANT_SKILLS_CACHE", Path.home() / ".cache" / "quant-skills"))
@@ -62,13 +64,18 @@ def periods_per_year(interval: str, calendar: str = "24/7") -> float:
 
     calendar="24/7" (default): 365 * 86400 / interval seconds.
     calendar="equity": 252 trading days; intraday bars assume a 6.5-hour session.
+    Weekly ("1w") and monthly ("1mo") bars are 52 and 12 a year on either calendar.
     """
+    if calendar not in ("24/7", "equity"):
+        raise ValueError("calendar must be '24/7' or 'equity'")
+    if isinstance(interval, str) and interval in _FIXED_PER_YEAR:
+        return _FIXED_PER_YEAR[interval]
     sec = INTERVAL_SECONDS[interval] if isinstance(interval, str) else float(interval)
     if calendar == "24/7":
         return 365 * 86400 / sec
-    if calendar == "equity":
-        return 252.0 if sec >= 86400 else 252 * 6.5 * 3600 / sec
-    raise ValueError("calendar must be '24/7' or 'equity'")
+    if sec >= 86400:
+        return 252 * 86400 / sec  # n-day bars on a 252-day year
+    return 252 * 6.5 * 3600 / sec
 
 
 def _to_float64(df: pd.DataFrame) -> pd.DataFrame:

@@ -281,3 +281,41 @@ def test_btc_5m_resampled_to_1h_equals_binance_1h_klines(net):
     print(f"\nAperiodic 5m resampled to 1h vs Binance 1h klines, 2025-05-01: OHLC exact on {exact} of {len(j)} "
           f"hours; {dropped} incomplete buckets in May")
     assert len(j) == 24 and exact == 24 and dropped == 0
+
+
+# ---------------------------------------------------------------- the eval cases' known answers
+
+EVALS = ROOT / "plugins" / "quant-foundations" / "evals"
+
+
+def test_eval_join_funding_answer(tmp_path):
+    rng = np.random.default_rng(3)
+    t5 = pd.date_range("2025-05-01", periods=576, freq="5min", tz="UTC")
+    close = (94000 * np.exp(np.cumsum(rng.normal(0, 8e-4, 576)))).round(1)
+    open_ = np.r_[94000.0, close[:-1]]
+    bars = pd.DataFrame({"time": t5, "open": open_, "high": np.maximum(open_, close),
+                         "low": np.minimum(open_, close), "close": close,
+                         "volume": rng.uniform(50, 400, 576).round(3)})
+    t1 = pd.date_range("2025-05-01", periods=48, freq="1h", tz="UTC")
+    fund = pd.DataFrame({"time": t1, "funding_rate": np.round(rng.integers(1, 99, 48) * 1e-6, 8)})
+    j = aj.asof_join(bars, fund, left_known=aj.known_at(bars, "5m"), right_known=aj.known_at(fund, "1h"))
+    naive = pd.merge_asof(bars, fund, on="time")
+    at = pd.Timestamp("2025-05-01 10:30", tz="UTC")
+    assert j.set_index("time").loc[at, "funding_rate"] == 4.5e-05
+    assert naive.set_index("time").loc[at, "funding_rate"] == 5.5e-05
+
+
+def test_eval_nvda_csv_counts():
+    r = pd.read_csv(EVALS / "market-data-hygiene--nvda-funding-zeros" / "data" / "nvda_funding_1h_2026-07.csv")
+    upd = r["funding_rate_update_frequency"].fillna(0) > 0
+    row = rows(cd.check(r, kind="funding", interval="1h"))["zero_vs_missing"]
+    print(f"\nNVDA eval file: all-hours mean {r.funding_rate.mean():.3e}; mean over {int(upd.sum())} hours with an "
+          f"update {r.funding_rate[upd].mean():.3e}; {row['count']} hours zero with no update")
+    assert len(r) == 744 and int(upd.sum()) == 253 and row["count"] == 491
+
+
+def test_eval_qa_file_counts():
+    r = rows(cd.check(pd.read_csv(EVALS / "market-data-hygiene--qa-planted" / "data" / "btc_5m_week.csv"),
+                      kind="bars", interval="5m"))
+    assert (r["duplicates"]["count"], r["gaps"]["count"], r["ohlc"]["count"]) == (3, 6, 2)
+    assert r["timezone"]["status"] == "warn" and "2025-05-05 04:00" in r["gaps"]["detail"]

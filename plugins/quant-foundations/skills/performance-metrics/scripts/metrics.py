@@ -62,6 +62,9 @@ def resolve_periods(times=None, interval: str | None = None, calendar: str = "24
         sec = inferred
     if periods_per_year:
         return float(periods_per_year), sec, f"{periods_per_year:,.6g} periods a year (given)"
+    for lo, hi, ppy, name in ((27, 32, 12, "monthly"), (88, 93, 4, "quarterly")):
+        if sec is not None and lo * DAY <= sec <= hi * DAY:  # calendar months differ in length
+            return float(ppy), sec, f"{ppy} periods a year ({name} returns)"
     if sec is None:
         raise SystemExit("cannot tell the bar interval: pass --interval (5m, 1h, 1d, ...) or "
                          "--periods-per-year, or give the file a time column")
@@ -212,7 +215,7 @@ def compute(r, ppy: float, times=None, interval_seconds: float | None = None, rf
     se = sharpe_se(sr, n, skew, kurt)
     z = N01.inv_cdf(0.975)
     out.update(sharpe_per_period=sr, sharpe_annual=sr * math.sqrt(ppy),
-               sharpe_if_252=sr * math.sqrt(252) if abs(ppy - 252) > 1e-9 else None,
+               sharpe_if_252=sr * math.sqrt(252) if ppy > 252 * 1.01 else None,
                sharpe_se_per_period=se,
                sharpe_ci95_annual=[(sr - z * se) * math.sqrt(ppy), (sr + z * se) * math.sqrt(ppy)])
     lags = acf_lags or newey_west_lags(n)
@@ -241,7 +244,7 @@ def compute(r, ppy: float, times=None, interval_seconds: float | None = None, rf
         at = lambda j: None if j is None else ("start" if j == 0 else str(t.iloc[j - 1]))  # noqa: E731
         out.update(peak_time=at(dd["peak_index"]), trough_time=at(dd["trough_index"]),
                    recovery_time=at(dd["recovery_index"]))
-    per_day = (interval_seconds / DAY) if interval_seconds else 365.0 / ppy
+    per_day = 365.0 / ppy  # calendar days per period
     out["longest_underwater_days"] = dd["longest_underwater_periods"] * per_day
     out["calmar"] = (out["cagr"] / abs(dd["max_drawdown"])) if out["cagr"] is not None and dd["max_drawdown"] < 0 else None
 

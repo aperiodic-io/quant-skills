@@ -82,6 +82,9 @@ def test_two_hundred_trials_best_sharpe_2_1_over_three_years(capsys):
     assert round(res["dsr"], 3) == 0.807 and round(eq["dsr"], 3) == 0.807
     assert round(res["sr0_annual"], 2) == 1.60 and not res["passes_95"]
     assert round(wrong, 4) == 1.0
+    bonf = min(1.0, 200 * (1 - dsr.N01.cdf(t)))
+    print(f"Bonferroni test that all 200 have zero Sharpe: adjusted one-sided p = {bonf:.3f}")
+    assert round(bonf, 3) == 0.028
 
 
 def test_trial_matrix_mode_and_effective_n(tmp_path, capsys):

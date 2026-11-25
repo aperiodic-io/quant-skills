@@ -226,7 +226,7 @@ def test_clean_control_has_no_fail(tmp_path, market):
     a = _write(tmp_path, bars, target, funding, _user_backtest(bars, target, funding),
                CLEAN_FLAGS + ["--universe", str(tmp_path / "u.csv")])
     assert a["verdict"] == "valid as stated", [c for c in a["checks"] if c["status"] != "PASS"]
-    print("clean control:", a["verdict"])
+    print(f"clean control: {a['verdict']} ({len(a['checks'])} checks)")
 
 
 def test_bug_same_bar_execution(tmp_path, market):
@@ -278,7 +278,7 @@ def test_bug_liquidation_the_close_never_saw(tmp_path):
     a = _write(tmp_path, bars, target, funding, res,
                ["--capital", "100", "--mmr", "0.005", *CLEAN_FLAGS])
     assert _status(a, 6) == "FAIL" and "never crossed" in a["checks"][5]["evidence"]
-    print("liquidation:", a["checks"][5]["evidence"])
+    print(f"liquidation at {a['liquidation']['max_leverage']:.0f}x:", a["checks"][5]["evidence"])
 
 
 def test_bug_survivorship(tmp_path, market):
@@ -327,6 +327,7 @@ def test_constant_long_on_aperiodic_btc_with_binance_settled_funding():
     price_ret = float(bars["close"].iloc[-1] / entry - 1)
     got = float(led["net_pnl"].sum() / cap)
     assert abs(got - (price_ret - paid)) < 1e-9
+    print("identity holds to 1e-9")
     print(f"BTC May 2025, 1x long from {bars['time'].iloc[1]}: price return {price_ret:.4%}, "
           f"funding paid {paid:.4%} at {int(held.sum())} settlements, total {got:.4%}")
 

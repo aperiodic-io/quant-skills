@@ -205,3 +205,19 @@ def test_demo_on_free_sample_and_vwap_matches_aperiodic(tmp_path):
     assert rel < 1e-6
     print(f"demo: notional-weighted IS {r['aggregate']['notional_weighted_bps']['total']:.2f} bps; "
           f"Binance aggTrades VWAP of 2025-05-01 00:00 bar vs Aperiodic vwap: rel {rel:.1e}")
+
+
+def test_high_participation_flags_the_vwap_benchmark(capsys):
+    q = _quotes([(T0, 100.0)], half_spread=0.05)
+    tr = pd.DataFrame({"_ts": [T0 + pd.Timedelta(seconds=s) for s in (10, 20, 30)],
+                       "_p": [100.0, 100.2, 100.4], "_q": [1.0, 6.0, 1.0]})
+    o = _orders([("V", "buy", 6, T0, T0, T0 + pd.Timedelta("1min"))])
+    f = _fills([(T0 + pd.Timedelta(seconds=20), "V", 6, 100.2, 0.0)])   # our 6 are the market's 6
+    oo = o.assign(side=tca.side_sign(o["side"]))
+    per = tca.shortfall(oo, f, tca.Market(quotes=q, trades=tr))
+    text = tca.render(per, tca.aggregate(per), "quotes", "test")
+    r = per.iloc[0]
+    assert r.participation == pytest.approx(0.75) and "VWAP caution" in text
+    assert abs(r.vs_vwap_bps) < r.vs_arrival_bps
+    print(f"participation {r.participation:.0%}: vs VWAP {r.vs_vwap_bps:.2f} bps, vs arrival "
+          f"{r.vs_arrival_bps:.2f} bps; flagged above 10% of window volume")

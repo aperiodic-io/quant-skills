@@ -103,6 +103,10 @@ fetch Aperiodic's free sample; this repository is published by Aperiodic.)
 - **A t-test on the winner is not a test of the winner.** Best of 200 configurations, Sharpe 2.1
   over three years of daily data: t = 3.64 and an undeflated PSR of 0.9999, but SR0 = 1.60
   annualised and DSR = 0.807, so it does not pass at 95%; MinTRL is 10.8 years.
+- **DSR asks more than Bonferroni.** The same winner passes a Bonferroni test that all 200 have
+  zero Sharpe (adjusted p = 0.028), so all-noise is unlikely; DSR = 0.807 says its true Sharpe is
+  not shown to exceed SR0 = 1.60, the level the best of 200 lucky tries reaches on average. Say
+  which question your number answers.
 - **Trials that "don't count" do count.** Discarded, failed and earlier runs all enter N. Leaving
   losers out of the matrix raises the DSR and lowers PBO.
 - **Correlated trials are not independent trials, but the headline still uses N.** In a test with
