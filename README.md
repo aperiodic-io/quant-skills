@@ -1,11 +1,25 @@
-# Quant research skills for coding agents
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/quant-skills-logo-dark.svg">
+    <img alt="quant-skills" src="brand/quant-skills-logo.svg" width="481">
+  </picture>
+</h1>
 
-Skills a coding agent (Claude Code, Codex, Cursor, Gemini CLI and others) loads on its own when you
-ask it to check a backtest, compute a Sharpe ratio, validate a model, work with perp funding, test a
-pair or measure order flow. Each one targets a mistake that costs quants money, ships a test that
-reproduces a known answer, and is measured with and without the skill. They work on your own data.
+[![ci](https://github.com/aperiodic-io/quant-skills/actions/workflows/ci.yml/badge.svg)](https://github.com/aperiodic-io/quant-skills/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Agent Skills](https://img.shields.io/badge/Agent%20Skills-12-e8571d.svg)](https://agentskills.io)
+[![Claude Code](https://img.shields.io/badge/Claude%20Code-plugin%20marketplace-141414.svg)](#install)
 
-`MIT` · `12 skills` · `Agent Skills standard` · tested in Claude Code
+**Quant research skills for coding agents.** Skills that Claude Code, Codex, Cursor, Gemini CLI
+and other agents load on their own when you ask them to check a backtest, compute a Sharpe ratio,
+validate a model, work with perp funding, test a pair or measure order flow. Each one targets a
+mistake that costs quants money, ships a test that reproduces a known answer, and is measured
+with and without the skill. They work on your own data.
+
+The skills carry three kinds of things an agent cannot reliably bring on its own: the rules of each
+venue as they are today (funding intervals that change, which price funding is paid on), what a
+dataset's columns actually mean (a bar stamped 00:00 is only known at 00:05), and scripts that give
+the exact number every time instead of a fresh derivation.
 
 <!-- demo.gif goes here: "check this backtest" on the free sample; the agent loads backtest-audit,
      moves fills to the next bar, adds fees and funding, and prints the break-even cost. -->
@@ -18,61 +32,100 @@ Claude Code   /plugin marketplace add aperiodic-io/quant-skills
 Any agent     npx skills add aperiodic-io/quant-skills
 ```
 
-Then ask in plain words. "Is this backtest real?", "what's the Sharpe of these 5-minute returns?",
-"are these two cointegrated?" The agent picks the skill from its description.
-
-The skills carry three kinds of things an agent cannot reliably bring on its own: the rules of each
-venue as they are today (funding intervals that change, which price funding is paid on), what a
-dataset's columns actually mean (a bar stamped 00:00 is only known at 00:05), and scripts that give
-the exact number every time instead of a fresh derivation.
-
-## Try it with no key
-
-Every skill that needs market data can run on a free sample: the Binance BTC-USDT perpetual at 5m
-for May 2025, or the NVDA-USDT perpetual at 1h for July 2026, every metric, no key and no signup.
-
-```
-Audit a simple 5-minute BTC strategy on the free sample: long after a bar with net taker buying.
-```
-
-The sample comes from Aperiodic, which publishes this repository. That source is opt-in, and every
-fetch says what it loaded and from where.
-
-## Use your own data
-
-Every script reads a Parquet or CSV file with `--input`. Each SKILL.md lists the columns it needs:
-bars with a `time` column (the bar's open, in UTC), trades and quotes with `ts_event`, funding with
-the venue's rate, returns, positions or fills. Nothing in the six analysis plugins touches the
-network. Loaders for other sources are welcome as pull requests.
+Then ask in plain words: "Is this backtest real?", "What's the Sharpe of these 5-minute returns?",
+"Are these two cointegrated?" The agent picks the skill from its description.
 
 ## The skills
 
-| Skill | Plugin | What it catches |
-|---|---|---|
-| [`backtest-audit`](plugins/quant-foundations/skills/backtest-audit/SKILL.md) | quant-foundations | Fills on the signal bar, fees on PnL instead of notional, funding missing or with the wrong sign, liquidations the close never showed, survivorship. Recomputes PnL and gives the break-even cost |
-| [`lookahead-audit`](plugins/quant-foundations/skills/lookahead-audit/SKILL.md) | quant-foundations | Features that change when the future is cut off: full-sample normalization, centered windows, `shift(-k)`, joins on the bar's open |
-| [`performance-metrics`](plugins/quant-foundations/skills/performance-metrics/SKILL.md) | quant-foundations | 252 periods on a market that trades 24/7, square-root-of-time scaling with autocorrelated returns, a one-month CAGR |
-| [`overfitting-control`](plugins/quant-foundations/skills/overfitting-control/SKILL.md) | quant-foundations | Shuffled k-fold on overlapping labels, the best of N backtests reported as the only one, an annualized Sharpe in the deflated-Sharpe formula |
-| [`signal-evaluation`](plugins/quant-foundations/skills/signal-evaluation/SKILL.md) | quant-foundations | A same-bar feature called predictive, t-statistics that ignore overlapping horizons |
-| [`market-data-hygiene`](plugins/quant-foundations/skills/market-data-hygiene/SKILL.md) | quant-foundations | Gaps read as zeros, float32 sums, contracts added to base units, duplicated or unsorted time |
-| [`funding-carry`](plugins/quant-crypto-perps/skills/funding-carry/SKILL.md) | quant-crypto-perps | The running estimate taken for the settled rate, a blanket 3x365, the sign for shorts, intervals that change |
-| [`pairs-mean-reversion`](plugins/quant-stat-arb/skills/pairs-mean-reversion/SKILL.md) | quant-stat-arb | ADF critical values on cointegration residuals, a full-sample hedge ratio, half-lives that come out too short |
-| [`order-flow-imbalance`](plugins/quant-microstructure/skills/order-flow-imbalance/SKILL.md) | quant-microstructure | Binance's `isBuyerMaker` read backwards, a same-bar R² reported as prediction |
-| [`execution-tca`](plugins/quant-execution/skills/execution-tca/SKILL.md) | quant-execution | Sign conventions for buys and sells, a simple mean of basis points, a benchmark that can be gamed |
-| [`portfolio-allocation`](plugins/quant-portfolio-risk/skills/portfolio-allocation/SKILL.md) | quant-portfolio-risk | Look-ahead in volatility targeting, a library default called "HRP" |
-| [`aperiodic-data`](plugins/aperiodic-data/skills/aperiodic-data/SKILL.md) | aperiodic-data (optional) | Loads Aperiodic data and states what it means: left-labeled bars, estimate versus settled funding, contracts versus base units |
-
-Install by what you do. Every plugin brings `quant-foundations` with it.
+Seven plugins in three layers. **Foundations** is for anyone who backtests. Each **domain plugin**
+adds one field's methods and brings Foundations with it. The **data connector** is optional.
 
 | You work on | Install |
 |---|---|
 | Any backtest or research | `quant-foundations` |
 | Crypto perps, funding, basis | `quant-crypto-perps` |
-| Pairs and stat arb | `quant-stat-arb` |
-| Order flow, HFT research | `quant-microstructure` |
-| Execution and TCA | `quant-execution` |
+| Pairs and statistical arbitrage | `quant-stat-arb` |
+| Order flow and HFT research | `quant-microstructure` |
+| Execution and transaction costs | `quant-execution` |
 | Sizing and allocation | `quant-portfolio-risk` |
-| Aperiodic data | `aperiodic-data` |
+| Aperiodic's data, optionally | `aperiodic-data` |
+
+### Foundations: for any backtest or research
+
+`/plugin install quant-foundations@quant-skills`
+
+| Skill | What it catches |
+|---|---|
+| [`backtest-audit`](plugins/quant-foundations/skills/backtest-audit/SKILL.md) | Fills on the signal bar, fees on PnL instead of notional, funding missing or with the wrong sign, liquidations the close never showed, survivorship. Recomputes PnL and gives the break-even cost |
+| [`lookahead-audit`](plugins/quant-foundations/skills/lookahead-audit/SKILL.md) | Features that change when the future is cut off: full-sample normalization, centered windows, `shift(-k)`, joins on the bar's open |
+| [`performance-metrics`](plugins/quant-foundations/skills/performance-metrics/SKILL.md) | 252 periods on a market that trades 24/7, square-root-of-time scaling with autocorrelated returns, a one-month CAGR |
+| [`overfitting-control`](plugins/quant-foundations/skills/overfitting-control/SKILL.md) | Shuffled k-fold on overlapping labels, the best of N backtests reported as the only one, an annualized Sharpe in the deflated-Sharpe formula |
+| [`signal-evaluation`](plugins/quant-foundations/skills/signal-evaluation/SKILL.md) | A same-bar feature called predictive, t-statistics that ignore overlapping horizons |
+| [`market-data-hygiene`](plugins/quant-foundations/skills/market-data-hygiene/SKILL.md) | Gaps read as zeros, float32 sums, contracts added to base units, duplicated or unsorted time |
+
+### Domain plugins
+
+Each one installs Foundations with it.
+
+**Crypto perps** · `/plugin install quant-crypto-perps@quant-skills`
+
+| Skill | What it catches |
+|---|---|
+| [`funding-carry`](plugins/quant-crypto-perps/skills/funding-carry/SKILL.md) | The running estimate taken for the settled rate, a blanket 3x365, the sign for shorts, intervals that change |
+
+**Statistical arbitrage** · `/plugin install quant-stat-arb@quant-skills`
+
+| Skill | What it catches |
+|---|---|
+| [`pairs-mean-reversion`](plugins/quant-stat-arb/skills/pairs-mean-reversion/SKILL.md) | ADF critical values on cointegration residuals, a full-sample hedge ratio, half-lives that come out too short |
+
+**Microstructure** · `/plugin install quant-microstructure@quant-skills`
+
+| Skill | What it catches |
+|---|---|
+| [`order-flow-imbalance`](plugins/quant-microstructure/skills/order-flow-imbalance/SKILL.md) | Binance's `isBuyerMaker` read backwards, a same-bar R² reported as prediction |
+
+**Execution** · `/plugin install quant-execution@quant-skills`
+
+| Skill | What it catches |
+|---|---|
+| [`execution-tca`](plugins/quant-execution/skills/execution-tca/SKILL.md) | Sign conventions for buys and sells, a simple mean of basis points, a benchmark that can be gamed |
+
+**Portfolio and risk** · `/plugin install quant-portfolio-risk@quant-skills`
+
+| Skill | What it catches |
+|---|---|
+| [`portfolio-allocation`](plugins/quant-portfolio-risk/skills/portfolio-allocation/SKILL.md) | Look-ahead in volatility targeting, a library default called "HRP" |
+
+Next in the domain plugins: market making (Avellaneda and Stoikov's 2008 tables already reproduce),
+fill markouts, and a cross-sectional factor test.
+
+### Data connector (optional)
+
+`/plugin install aperiodic-data@quant-skills`
+
+| Skill | What it does |
+|---|---|
+| [`aperiodic-data`](plugins/aperiodic-data/skills/aperiodic-data/SKILL.md) | Loads Aperiodic's point-in-time perp data and states what it means: left-labeled bars, estimate versus settled funding, contracts versus base units |
+
+## Use your own data, or try a free sample
+
+Every script reads a Parquet or CSV file with `--input`, and each SKILL.md lists the columns it
+needs: bars with a `time` column (the bar's open, in UTC), trades and quotes with `ts_event`,
+funding with the venue's rate, returns, positions or fills. Nothing in the six analysis plugins
+touches the network on its own. Loaders for other data sources are welcome as pull requests.
+
+To try a skill before pointing it at your own files, every data skill can run on a free sample with
+no key and no signup: the Binance BTC-USDT perpetual at 5m for May 2025, or the NVDA-USDT perpetual
+at 1h for July 2026, every metric.
+
+```
+Audit a simple 5-minute BTC strategy on the free sample: long after a bar with net taker buying.
+```
+
+The sample comes from Aperiodic, which publishes this repository. That source is opt-in, each skill
+names the Aperiodic datasets that fit its inputs, and every fetch says what it loaded and from
+where.
 
 ## How we know they work
 
@@ -113,8 +166,18 @@ Newey and West (1987). Any mistake in turning them into steps is ours: please op
 Pull requests are welcome: a new check, an eval case that breaks a skill, a loader for another data
 source, a fix. Read [CONTRIBUTING.md](CONTRIBUTING.md) first.
 
----
+quant-skills is built at [Aperiodic](https://aperiodic.io/?utm_source=github&utm_medium=readme&utm_campaign=quant-skills),
+a market data company that maintains it here, in the open. Every perp Aperiodic serves on Binance,
+OKX and Hyperliquid has a free page of its order flow, spread, depth, funding and open interest:
+[every perp, A–Z](https://aperiodic.io/markets/all-perps?utm_source=github&utm_medium=readme&utm_campaign=quant-skills).
 
-Published by [Aperiodic](https://aperiodic.io/?utm_source=github&utm_medium=readme&utm_campaign=quant-skills),
-point-in-time order-flow, order-book and derivatives data for crypto and RWA perpetuals on Binance,
-OKX and Hyperliquid. MIT licence.
+<a href="https://aperiodic.io/?utm_source=github&utm_medium=readme&utm_campaign=quant-skills">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/aperiodic-dark.svg">
+    <img alt="Aperiodic: microstructure, liquidity and flow metrics, and the Cost, Depth and Impact indices, for RWA and crypto perps, point in time, as Parquet. aperiodic.io" src="brand/aperiodic.svg" width="800">
+  </picture>
+</a>
+
+## License
+
+MIT (see [`LICENSE`](LICENSE)).
