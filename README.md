@@ -230,7 +230,7 @@ A skill gets in only when all of these hold:
    The tests run on every pull request.
 3. **It is measured with and without.** `claude plugin eval` runs every case three times with the
    plugin and three times without. A skill ships when it scores at least 0.8 with it, improves the
-   mean by at least 0.25, and makes no case worse.
+   mean by at least 0.25, makes no case worse, and the agent actually called it ("fired").
 
 The table below is written by the `evals` workflow from its last run, for every skill and model,
 including any delta of zero.

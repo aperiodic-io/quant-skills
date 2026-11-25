@@ -12,9 +12,11 @@ Per skill and model:
   with     mean score of its cases with the plugin
   without  mean score of the same cases without it
   delta    with - without
-A skill meets the bar on a model when with >= 0.8, delta >= +0.25 and no case scores lower with
-the plugin than without (CONTRIBUTING.md, gate G3). Scores exclude the "skill fired" indicator:
-claude plugin eval reports it separately under with/without ablation.
+  fired    runs with the plugin in which the agent called the skill (the with-only `tool_used:
+           Skill` grader, which claude plugin eval reports apart from the score)
+A skill meets the bar on a model when with >= 0.8, delta >= +0.25, no case scores lower with the
+plugin than without (CONTRIBUTING.md, gate G3), and the skill fired in at least one run: a with
+arm in which it never fired did not measure the skill (a plugin that failed to load looks the same).
 """
 from __future__ import annotations
 
@@ -30,7 +32,10 @@ MODEL_ORDER = ["opus", "sonnet", "haiku"]
 
 
 def load(root: Path) -> tuple[dict, dict]:
-    """skill -> model -> list of (case, with, without, runs); and run metadata per model."""
+    """skill -> model -> list of (case, with, without, runs, fired); and run metadata per model.
+
+    fired is the number of with-arm runs in which the skill was called, or None when the case has
+    no skill-fired grader."""
     cells: dict = defaultdict(lambda: defaultdict(list))
     meta: dict = defaultdict(lambda: {"cost": 0.0, "dates": set(), "versions": set(), "partial": False})
     for f in sorted(root.glob("*/*.json")):
@@ -50,8 +55,20 @@ def load(root: Path) -> tuple[dict, dict]:
                 continue  # a case with no baseline arm says nothing about the skill
             arms = c.get("arms") or {}
             runs = len(arms.get("with") or []) or int(c.get("runsPerCase") or 0)  # runs that happened
-            cells[skill][model].append((name, float(w), float(wo), runs))
+            cells[skill][model].append((name, float(w), float(wo), runs, fired_runs(arms.get("with"))))
     return cells, meta
+
+
+def fired_runs(with_runs: list | None) -> int | None:
+    """With-arm runs whose skill-fired grader passed; None when no run has one."""
+    seen, fired = False, 0
+    for r in with_runs or []:
+        g = [g for g in r.get("graders") or []
+             if g.get("name") == "skill-fired" or str(g.get("explanation", "")).startswith("Skill called")]
+        if g:
+            seen = True
+            fired += any(x.get("passed") for x in g)
+    return fired if seen else None
 
 
 def summarise(rows: list) -> dict:
@@ -59,8 +76,12 @@ def summarise(rows: list) -> dict:
     w = sum(r[1] for r in rows) / n
     wo = sum(r[2] for r in rows) / n
     worse = [r[0] for r in rows if r[1] < r[2]]
+    known = [r for r in rows if r[4] is not None]
+    fired = sum(r[4] for r in known) if known else None
+    fired_of = sum(r[3] for r in known) if known else None
+    meets = w >= BAR_WITH and (w - wo) >= BAR_DELTA and not worse and fired != 0
     return {"with": w, "without": wo, "delta": w - wo, "cases": n, "runs": min(r[3] for r in rows),
-            "worse": worse, "meets": w >= BAR_WITH and (w - wo) >= BAR_DELTA and not worse}
+            "worse": worse, "fired": fired, "fired_of": fired_of, "meets": meets}
 
 
 def table(cells: dict, meta: dict) -> str:
@@ -79,6 +100,8 @@ def table(cells: dict, meta: dict) -> str:
                 continue
             s = summarise(rows)
             note = f" ({len(s['worse'])} case worse)" if s["worse"] else ""
+            if s["fired"] is not None:
+                note += f", fired {s['fired']}/{s['fired_of']}"
             parts.append(f"{s['with']:.2f} / {s['without']:.2f} ({s['delta']:+.2f}){note}")
             if s["meets"]:
                 meets.append(m)
@@ -92,7 +115,9 @@ def table(cells: dict, meta: dict) -> str:
             f"{'/'.join(sorted(x['dates']))}, Claude Code {'/'.join(sorted(x['versions']))}, "
             f"US${x['cost']:.2f}{' (partial: the cost ceiling was hit)' if x['partial'] else ''}."
         )
-    lines.append(f"- The bar: with >= {BAR_WITH}, delta >= +{BAR_DELTA}, and no case worse with the skill.")
+    lines.append(f"- The bar: with >= {BAR_WITH}, delta >= +{BAR_DELTA}, no case worse with the skill, "
+                 "and the skill fired in at least one run. Fired: runs with the plugin in which the "
+                 "agent called the skill.")
     return "\n".join(lines)
 
 
