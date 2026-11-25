@@ -1,7 +1,10 @@
 ---
+description: "Known answer. Cont-Kukanov-Stoikov OFI per 1-minute bar carries the book state across the bar boundary: +6 and -3."
 max_turns: 12
+timeout_seconds: 300
 allowed_tools: [Read, Write, Bash, Glob, Grep, Skill]
 tags: [known-answer, ofi]
+expected_outcome: "OFI +6 for the 00:00 bar and -3 for the 00:01 bar (the 00:01:01 update is measured against 00:00:50)."
 ---
 
 Here are top-of-book updates for one perp (UTC). Compute the order-flow imbalance per 1-minute

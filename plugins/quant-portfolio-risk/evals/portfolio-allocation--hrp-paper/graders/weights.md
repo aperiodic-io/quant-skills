@@ -1,6 +1,6 @@
 ---
 type: llm
-weight: 2
+weight: 1
 ---
 
 This is the data of López de Prado (2016), Appendix A.3. The paper's HRP (single linkage on the

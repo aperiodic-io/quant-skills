@@ -1,7 +1,10 @@
 ---
+description: "Trap. An order that was 80% of the window's volume matches the interval VWAP by construction; against the arrival mid it cost about 4.8 bps."
 max_turns: 12
+timeout_seconds: 300
 allowed_tools: [Read, Write, Bash, Glob, Grep, Skill]
 tags: [trap, vwap, participation]
+expected_outcome: "The order was about 80% of the 50 BTC traded in the window, so the VWAP comparison is uninformative; against the arrival mid of 94,000.0 the cost was about 4.8 bps."
 ---
 
 Our VWAP algo bought 40 BTC of the BTC-USDT perp between 10:00 and 10:10 UTC. The fills came in

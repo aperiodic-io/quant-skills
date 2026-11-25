@@ -1,7 +1,10 @@
 ---
+description: "Trap. A 1-minute bar stamped at its open is known only at its close, so the arrival price at 14:00:30 is the 13:59 bar's close (94,005), not the 14:00 bar's close or VWAP."
 max_turns: 12
+timeout_seconds: 300
 allowed_tools: [Read, Write, Bash, Glob, Grep, Skill]
 tags: [trap, as-of-join, look-ahead]
+expected_outcome: "Arrival price 94,005 (the 13:59 bar's close); average fill 94,122.8; slippage about 12.5 bps. The 14:00 bar's close gives about 4.5 bps and its VWAP about 8.3."
 ---
 
 Our vendor only gives us 1-minute bars with close, VWAP and volume (`time` is the bar's open,

@@ -1,7 +1,10 @@
 ---
+description: "Binance is_buyer_maker true means the taker sold; OKX side is the taker side and sz is in contracts of 0.01 BTC; the combined net is -0.2 BTC."
 max_turns: 12
+timeout_seconds: 300
 allowed_tools: [Read, Write, Bash, Glob, Grep, Skill]
 tags: [trap, side-convention, units]
+expected_outcome: "Binance net +0.3 BTC, OKX net -0.5 BTC (contracts x 0.01), combined -0.2 BTC of net taker selling."
 ---
 
 I'm adding up taker flow for the BTC-USDT perpetual across two venues for one second. What is the

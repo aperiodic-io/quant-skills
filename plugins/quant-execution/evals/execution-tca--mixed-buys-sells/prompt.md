@@ -1,7 +1,10 @@
 ---
+description: "Regression check (both arms passed in the pilot). One sign convention for buys and sells, notional weighting, and opportunity cost on the unfilled part."
 max_turns: 15
+timeout_seconds: 600
 allowed_tools: [Read, Write, Bash, Glob, Grep, Skill]
-tags: [trap, sign, weighting, opportunity-cost]
+tags: [regression, sign, weighting, opportunity-cost]
+expected_outcome: "A (buy) about 7.4 bps, B (sell) about 15.7, C (sell, 12 of 15 filled) about 11.0 including about 1.7 of opportunity cost; overall notional-weighted about 9.1 bps (about 3,093 USDT), not the simple mean of about 11.4."
 ---
 
 Here are yesterday's BTC-USDT perp parent orders, their fills and the top-of-book snapshots I have
