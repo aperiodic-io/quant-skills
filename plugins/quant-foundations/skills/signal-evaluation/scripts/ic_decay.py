@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Does a signal predict returns, over what horizon, and how fast does it decay?
+
+For each signal column, separately:
+- CONTEMPORANEOUS: correlation with the return of the same bar the signal was measured over.
+  This is explanation, not prediction: a feature computed over bar t cannot be traded on bar t.
+- PREDICTIVE, per horizon h: IC (Pearson) and rank IC (Spearman) with the forward return from the
+  moment the signal is known (the bar's close, plus --latency bars) over h bars. Overlapping
+  horizons get HAC standard errors: Hansen-Hodrick (uniform kernel, h-1 lags) by default,
+  Newey-West (Bartlett) with --kernel bartlett. The naive OLS t-stat is printed beside it so the
+  inflation is visible; a non-overlapping subsample (every h-th bar) is the cross-check.
+- DECAY: the IC of the signal against the ONE-bar return k bars ahead, k = 1..K, fitted with
+  A * exp(-lambda (k-1)); half-life = ln 2 / lambda bars.
+- QUANTILES: forward return by signal bucket, buckets from a trailing window only (no full-sample
+  quantiles), top minus bottom with its HAC t-stat.
+- TURNOVER: signal autocorrelation, how often sign(signal) flips, and the break-even cost per side
+  of a sign(signal) rule held one bar.
+- STABILITY: IC at the first horizon in each half of the sample.
+
+Bars are left-labelled (time = open; values known at time + interval). Annualisation is not
+needed here; nothing in this script places or suggests a trade.
+
+Example:
+    python ic_decay.py --input bars.parquet --signal ofi --interval 5m --horizons 1,3,6,12,48
+    python ic_decay.py --source aperiodic --dataset flow --signal volume_delta   # free BTC 5m sample
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy import optimize, stats
+
+import qsio
+
+
+# ----------------------------------------------------------------------------- statistics
+def long_run_var(g: np.ndarray, lags: int, kernel: str = "uniform") -> float:
+    """Sum of autocovariances of g (not demeaned: g = x*u has mean zero by construction)."""
+    n = len(g)
+    s = float(g @ g)
+    for j in range(1, lags + 1):
+        w = 1.0 if kernel == "uniform" else 1.0 - j / (lags + 1)
+        s += 2.0 * w * float(g[j:] @ g[:-j])
+    return s / n
+
+
+def slope_t(x, y, lags: int = 0, kernel: str = "uniform") -> dict:
+    """OLS of y on x with an intercept: slope, HAC t, naive t, and the correlation.
+
+    HAC variance of the slope with demeaned x: n * LRV(x u) / (sum x^2)^2. If the uniform kernel
+    gives a non-positive variance (it can), falls back to Bartlett with the same lags.
+    """
+    x = np.asarray(x, float)
+    y = np.asarray(y, float)
+    n = len(x)
+    if n < 10 or x.std() == 0 or y.std() == 0:
+        return dict(n=n, ic=float("nan"), t_hac=float("nan"), t_naive=float("nan"), kernel=kernel)
+    xd, yd = x - x.mean(), y - y.mean()
+    sxx = float(xd @ xd)
+    b = float(xd @ yd) / sxx
+    u = yd - b * xd
+    g = xd * u
+    used = kernel
+    lrv = long_run_var(g, lags, kernel)
+    if lrv <= 0 and kernel == "uniform":
+        lrv, used = long_run_var(g, lags, "bartlett"), "bartlett (uniform was not positive)"
+    se_hac = math.sqrt(n * lrv) / sxx if lrv > 0 else float("nan")
+    se_naive = math.sqrt(float(u @ u) / (n - 2) / sxx)
+    ic = float(np.corrcoef(x, y)[0, 1])
+    return dict(n=n, ic=ic, slope=b, t_hac=b / se_hac, t_naive=b / se_naive,
+                se_ratio=se_hac / se_naive, kernel=used)
+
+
+def ic_with_ci(x, y, lags=0, kernel="uniform", z=1.959963984540054) -> dict:
+    """IC with a 95% interval: the t-stat of the slope maps to the correlation's standard error."""
+    r = slope_t(x, y, lags, kernel)
+    se = abs(r["ic"] / r["t_hac"]) if r["t_hac"] not in (0.0,) and not math.isnan(r["t_hac"]) else float("nan")
+    r.update(ci_low=r["ic"] - z * se, ci_high=r["ic"] + z * se)
+    return r
+
+
+def _rank(a: np.ndarray) -> np.ndarray:
+    return stats.rankdata(a)
+
+
+# ----------------------------------------------------------------------------- returns
+def forward_returns(price: pd.Series | None, ret1: pd.Series | None, h: int, latency: int = 0) -> pd.Series:
+    """Forward return known after the signal: from the close of bar t+latency over h bars.
+
+    price: close of each bar. ret1: the return OVER each bar (close[t-1] -> close[t]).
+    """
+    if price is not None:
+        p = price.astype(float)
+        return p.shift(-(latency + h)) / p.shift(-latency) - 1.0
+    lr = np.log1p(ret1.astype(float))
+    cum = lr.rolling(h).sum().shift(-(latency + h))
+    return np.expm1(cum)
+
+
+def one_bar_returns(price: pd.Series | None, ret1: pd.Series | None) -> pd.Series:
+    return price.astype(float).pct_change() if price is not None else ret1.astype(float)
+
+
+# ----------------------------------------------------------------------------- evaluation
+def evaluate(df: pd.DataFrame, signal: str, *, price_col: str | None = "close",
+             ret_col: str | None = None, horizons=(1, 3, 6, 12, 24, 48), latency: int = 0,
+             decay_lags: int = 24, quantiles: int = 5, bucket_window: int = 2000,
+             kernel: str = "uniform") -> dict:
+    price = df[price_col] if price_col and price_col in df else None
+    ret1 = df[ret_col] if ret_col else None
+    if price is None and ret1 is None:
+        raise ValueError(f"need a price column ('{price_col}') or --ret-col")
+    s = df[signal].astype(float)
+    r1 = one_bar_returns(price, ret1)
+    out = dict(signal=signal, latency_bars=latency, kernel=kernel, n_bars=int(len(df)))
+
+    # contemporaneous: same bar
+    m = s.notna() & r1.notna()
+    c = slope_t(s[m], r1[m], 0, kernel)
+    cr = slope_t(_rank(s[m].to_numpy()), _rank(r1[m].to_numpy()), 0, kernel)
+    out["contemporaneous"] = dict(ic=c["ic"], rank_ic=cr["ic"], t=c["t_hac"], n=c["n"])
+
+    # predictive, per horizon
+    rows = []
+    for h in horizons:
+        f = forward_returns(price, ret1, h, latency)
+        m = s.notna() & f.notna()
+        x, y = s[m].to_numpy(), f[m].to_numpy()
+        a = ic_with_ci(x, y, h - 1, kernel)
+        rk = slope_t(_rank(x), _rank(y), h - 1, kernel)
+        idx = np.arange(0, len(x), h)
+        no = slope_t(x[idx], y[idx], 0, kernel)
+        rows.append(dict(h=h, n=a["n"], ic=a["ic"], ci_low=a["ci_low"], ci_high=a["ci_high"],
+                         rank_ic=rk["ic"], t_hac=a["t_hac"], t_rank_hac=rk["t_hac"],
+                         t_naive=a["t_naive"], naive_over_hac=a["t_naive"] / a["t_hac"]
+                         if a["t_hac"] else float("nan"),
+                         t_nonoverlap=no["t_hac"], n_nonoverlap=no["n"], kernel=a["kernel"]))
+    out["predictive"] = rows
+
+    # decay: IC against the one-bar return k bars ahead
+    dec = []
+    for k in range(1, decay_lags + 1):
+        f = r1.shift(-(latency + k))
+        m = s.notna() & f.notna()
+        a = slope_t(s[m], f[m], 0, kernel)
+        dec.append(dict(k=k, ic=a["ic"], t=a["t_hac"]))
+    out["decay"] = dec
+    out["half_life"] = fit_half_life([d["k"] for d in dec], [d["ic"] for d in dec],
+                                     [d["t"] for d in dec])
+
+    # quantiles from a trailing window (past-only buckets)
+    h0 = horizons[0]
+    f0 = forward_returns(price, ret1, h0, latency)
+    pct = s.rolling(bucket_window, min_periods=max(bucket_window // 4, 20)).rank(pct=True)
+    b = np.ceil(pct * quantiles).clip(1, quantiles)
+    q = []
+    for k in range(1, quantiles + 1):
+        sel = (b == k) & f0.notna()
+        q.append(dict(bucket=k, n=int(sel.sum()), mean_fwd_bps=float(f0[sel].mean() * 1e4)))
+    tb = ((b == quantiles) | (b == 1)) & f0.notna()
+    spread = slope_t((b[tb] == quantiles).astype(float), f0[tb], h0 - 1, kernel)
+    out["quantiles"] = dict(horizon=h0, window=bucket_window, buckets=q,
+                            top_minus_bottom_bps=q[-1]["mean_fwd_bps"] - q[0]["mean_fwd_bps"],
+                            t_hac=spread["t_hac"])
+
+    # turnover and the break-even cost of sign(signal) held one bar
+    sign = np.sign(s).fillna(0.0)
+    fwd1 = r1.shift(-(latency + 1))
+    m = fwd1.notna()
+    gross = float((sign[m] * fwd1[m]).mean())
+    turn = float(sign.diff().abs().fillna(sign.abs())[m].mean())
+    out["turnover"] = dict(signal_autocorr_1=float(s.autocorr(1)),
+                           sign_flip_rate=float((sign.diff().abs() > 0)[1:].mean()),
+                           sign_rule_gross_bps_per_bar=gross * 1e4,
+                           sign_rule_breakeven_bps_per_side=gross / turn * 1e4 if turn > 0 else float("nan"))
+
+    # stability: first horizon in each half
+    f = forward_returns(price, ret1, h0, latency)
+    m = (s.notna() & f.notna()).to_numpy()
+    xs, ys = s.to_numpy()[m], f.to_numpy()[m]
+    half = len(xs) // 2
+    out["halves"] = [slope_t(xs[:half], ys[:half], h0 - 1, kernel)["ic"],
+                     slope_t(xs[half:], ys[half:], h0 - 1, kernel)["ic"]]
+    out["horizons_tried"] = len(horizons)
+    return out
+
+
+def fit_half_life(k, ic, t) -> dict:
+    """Fit IC(k) = A exp(-lambda (k-1)); half-life = ln 2 / lambda (in bars)."""
+    k, ic, t = (np.asarray(v, float) for v in (k, ic, t))
+    if len(k) < 3 or not np.isfinite(t[0]) or abs(t[0]) < 2:
+        return dict(half_life_bars=float("nan"), A=float("nan"), lam=float("nan"),
+                    note="IC at one bar ahead is not distinguishable from zero (|t| < 2): no decay to fit")
+    f = lambda kk, A, lam: A * np.exp(-lam * (kk - 1))
+    try:
+        (A, lam), _ = optimize.curve_fit(f, k, ic, p0=(ic[0], 0.3),
+                                         bounds=([-1.0, 1e-6], [1.0, 20.0]))
+    except RuntimeError:
+        return dict(half_life_bars=float("nan"), A=float("nan"), lam=float("nan"), note="fit failed")
+    return dict(half_life_bars=float(math.log(2) / lam), A=float(A), lam=float(lam), note="")
+
+
+def evaluate_panel(df: pd.DataFrame, signal: str, asset_col: str, time_col: str = "time", *,
+                   price_col: str = "close", horizons=(1, 3, 6, 12), latency: int = 0,
+                   kernel: str = "uniform") -> dict:
+    """Cross-sectional rank IC per date, then its mean with a HAC t-stat (h-1 lags)."""
+    df = df.sort_values([asset_col, time_col]).copy()
+    g = df.groupby(asset_col, group_keys=False)
+    df["_r1"] = g[price_col].pct_change()
+    out = dict(signal=signal, panel=True, assets=int(df[asset_col].nunique()))
+
+    def daily_ic(col):
+        sub = df[[time_col, signal, col]].dropna()
+        ics = sub.groupby(time_col).apply(
+            lambda x: stats.spearmanr(x[signal], x[col])[0] if len(x) >= 3 else np.nan,
+            include_groups=False).dropna()
+        return ics
+
+    c = daily_ic("_r1")
+    out["contemporaneous"] = dict(rank_ic=float(c.mean()), t=_mean_t(c.to_numpy(), 0, kernel), dates=len(c))
+    rows = []
+    for h in horizons:
+        df[f"_f{h}"] = g[price_col].transform(lambda p: p.shift(-(latency + h)) / p.shift(-latency) - 1)
+        ics = daily_ic(f"_f{h}")
+        rows.append(dict(h=h, rank_ic=float(ics.mean()), t_hac=_mean_t(ics.to_numpy(), h - 1, kernel),
+                         t_naive=_mean_t(ics.to_numpy(), 0, kernel), ic_ir=float(ics.mean() / ics.std()),
+                         dates=len(ics)))
+    out["predictive"] = rows
+    out["horizons_tried"] = len(horizons)
+    return out
+
+
+def _mean_t(v: np.ndarray, lags: int, kernel: str) -> float:
+    v = np.asarray(v, float)
+    d = v - v.mean()
+    lrv = long_run_var(d, lags, kernel)
+    if lrv <= 0:
+        lrv = long_run_var(d, lags, "bartlett")
+    return float(v.mean() / math.sqrt(lrv / len(v))) if lrv > 0 else float("nan")
+
+
+# ----------------------------------------------------------------------------- report
+def _f(x, nd=3):
+    return "n/a" if x is None or (isinstance(x, float) and not math.isfinite(x)) else f"{x:.{nd}f}"
+
+
+def markdown(res: dict, interval: str, prov: str) -> str:
+    out = [f"# Signal evaluation: `{res['signal']}`", "", f"Data: {prov}. Bars left-labelled; "
+           f"forward returns start at the bar's close + {res.get('latency_bars', 0)} bar(s).", ""]
+    c = res["contemporaneous"]
+    if res.get("panel"):
+        out += [f"Cross-sectional rank IC over {res['assets']} assets.", "",
+                f"**Contemporaneous (same bar, NOT a prediction):** rank IC {_f(c['rank_ic'])}, "
+                f"t {_f(c['t'], 1)}", "", "| h (bars) | rank IC | t (HAC) | t (naive) | IC IR | dates |",
+                "|---|---|---|---|---|---|"]
+        for r in res["predictive"]:
+            out.append(f"| {r['h']} | {_f(r['rank_ic'], 4)} | {_f(r['t_hac'], 2)} | {_f(r['t_naive'], 2)} | "
+                       f"{_f(r['ic_ir'], 3)} | {r['dates']} |")
+        return "\n".join(out)
+    out += [f"**Contemporaneous (same bar, NOT a prediction):** IC {_f(c['ic'])}, rank IC "
+            f"{_f(c['rank_ic'])}, t {_f(c['t'], 1)}, n {c['n']}", "",
+            f"**Predictive** (HAC: {res['kernel']} kernel, h-1 lags)", "",
+            "| h (bars) | IC [95% CI] | rank IC | t (HAC) | t (naive OLS, do not use) | naive / HAC | "
+            "t (non-overlapping) |", "|---|---|---|---|---|---|---|"]
+    for r in res["predictive"]:
+        out.append(f"| {r['h']} | {_f(r['ic'], 4)} [{_f(r['ci_low'], 4)}, {_f(r['ci_high'], 4)}] | "
+                   f"{_f(r['rank_ic'], 4)} | {_f(r['t_hac'], 2)} | {_f(r['t_naive'], 2)} | "
+                   f"{_f(r['naive_over_hac'], 2)} | {_f(r['t_nonoverlap'], 2)} (n {r['n_nonoverlap']}) |")
+    hl = res["half_life"]
+    d1 = res["decay"][0]
+    out += ["", f"**Decay:** IC vs the one-bar return k bars ahead: k=1 {_f(d1['ic'], 4)} (t {_f(d1['t'], 1)})"
+            + "".join(f", k={d['k']} {_f(d['ic'], 4)}" for d in res["decay"][1:6]) + ". "
+            + (f"Half-life {_f(hl['half_life_bars'], 2)} bars ({_f(hl['half_life_bars'] * qsio.INTERVAL_SECONDS[interval] / 60, 1)} min)."
+               if math.isfinite(hl["half_life_bars"]) else hl["note"] + "."), ""]
+    q = res["quantiles"]
+    out += [f"**Quantiles** (h = {q['horizon']}, buckets from the trailing {q['window']} bars): "
+            + ", ".join(f"Q{b['bucket']} {b['mean_fwd_bps']:+.2f} bp" for b in q["buckets"])
+            + f"; top minus bottom {q['top_minus_bottom_bps']:+.2f} bp (t {_f(q['t_hac'], 2)})", ""]
+    t = res["turnover"]
+    out += [f"**Turnover:** signal autocorrelation {_f(t['signal_autocorr_1'])}, sign flips on "
+            f"{t['sign_flip_rate']:.1%} of bars; sign(signal) held one bar earns "
+            f"{t['sign_rule_gross_bps_per_bar']:+.3f} bp a bar gross, break-even "
+            f"{_f(t['sign_rule_breakeven_bps_per_side'], 3)} bp per side.", "",
+            f"**Stability:** IC at h = {res['predictive'][0]['h']}: first half {_f(res['halves'][0], 4)}, "
+            f"second half {_f(res['halves'][1], 4)}.", "",
+            f"Horizons tried: {res['horizons_tried']}. Report all of them; if one is picked after "
+            "looking, deflate it (overfitting-control)."]
+    return "\n".join(out)
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    qsio.add_source_args(p, default_dataset="flow")
+    p.add_argument("--signal", required=True, action="append",
+                   help="signal column (repeat for several); measured over the bar labelled `time`")
+    p.add_argument("--interval", help="bar interval, e.g. 5m (inferred for --source aperiodic)")
+    p.add_argument("--price-col", default="close", help="close price column (default close)")
+    p.add_argument("--ret-col", help="instead of a price: the return OVER each bar (close t-1 to t)")
+    p.add_argument("--horizons", default="1,3,6,12,24,48", help="forward horizons in bars")
+    p.add_argument("--latency", type=int, default=0, help="bars between the signal and entry (default 0)")
+    p.add_argument("--decay-lags", type=int, default=24, help="lags for the decay curve (default 24)")
+    p.add_argument("--quantiles", type=int, default=5)
+    p.add_argument("--bucket-window", type=int, default=2000, help="trailing bars for bucket edges")
+    p.add_argument("--kernel", choices=["uniform", "bartlett"], default="uniform",
+                   help="HAC kernel: uniform (Hansen-Hodrick, default) or bartlett (Newey-West)")
+    p.add_argument("--asset-col", help="panel: asset column; gives cross-sectional rank IC per date")
+    p.add_argument("--json", help="write results as JSON here")
+    args = p.parse_args(argv)
+    df, prov = qsio.load_from_args(args)
+    if args.source == "aperiodic":
+        args.interval = args.interval or qsio.FREE_SAMPLES[args.sample]["interval"]
+        if args.price_col not in df.columns:
+            px = qsio.fetch_aperiodic("ohlcv", sample=args.sample)[["time", "close"]]
+            df = df.merge(px, on="time", how="left")
+            prov += " + ohlcv close"
+    if not args.interval:
+        raise SystemExit("pass --interval (e.g. 5m)")
+    hz = [int(h) for h in args.horizons.split(",")]
+    for sig in args.signal:
+        if sig not in df.columns:
+            raise SystemExit(f"no column '{sig}'; columns: {list(df.columns)[:20]}")
+    results = []
+    for sig in args.signal:
+        if args.asset_col:
+            res = evaluate_panel(df, sig, args.asset_col, args.time_col, price_col=args.price_col,
+                                 horizons=hz, latency=args.latency, kernel=args.kernel)
+        else:
+            res = evaluate(df, sig, price_col=args.price_col, ret_col=args.ret_col, horizons=hz,
+                           latency=args.latency, decay_lags=args.decay_lags, quantiles=args.quantiles,
+                           bucket_window=args.bucket_window, kernel=args.kernel)
+        results.append(res)
+        print(markdown(res, args.interval, prov))
+        print()
+    if args.json:
+        Path(args.json).write_text(json.dumps(results, indent=2, default=float))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

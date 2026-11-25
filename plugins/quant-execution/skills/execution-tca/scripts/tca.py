@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""Transaction cost analysis: implementation shortfall per parent order and in aggregate.
+
+Sign convention: s = +1 for a buy, -1 for a sell; every cost is s * (paid - benchmark), so a
+POSITIVE number is always a cost, for buys and sells alike. Fees: positive = paid, negative = rebate.
+
+Decomposition (Perold 1988, expanded with a delay term as in Kissell 2013), in quote currency, for a
+parent order of X with fills x_i at p_i (Q = sum x_i), decision mid P_d, arrival mid P_a, end mid P_e:
+
+  delay        = s * X * (P_a - P_d)               waiting between decision and arrival
+  execution    = s * sum x_i (p_i - P_a)           impact + timing while working the order
+     at_fill   = s * sum x_i (p_i - mid_i)         spread and immediate impact (mid at each fill)
+     drift     = s * sum x_i (mid_i - P_a)         market move and permanent impact during the order
+  opportunity  = s * (X - Q) * (P_e - P_a)         the part never filled, marked at the end
+  fees         = sum of fees
+  total        = delay + execution + opportunity + fees  (exactly), in bps of X * P_d
+
+Aggregate across orders by notional: sum(total) / sum(X * P_d). The simple mean of per-order bps
+is printed only to show how far it is from the notional-weighted figure.
+
+Examples
+  python3 tca.py analyse --fills fills.csv --orders orders.csv --quotes quotes.parquet
+  python3 tca.py analyse --fills fills.csv --orders orders.csv --input bars.parquet --interval 1m
+  python3 tca.py analyse --demo --source aperiodic --sample btc-5m     # simulated TWAP, free sample
+  python3 tca.py pretrade --qty 50 --adv 200000 --daily-vol 0.03 --spread-bps 0.2
+
+Research only: reads files, prints a report, writes JSON with --json. Places no orders.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+import qsio
+
+COMPONENTS = ["delay", "execution", "opportunity", "fees"]
+
+
+# ----------------------------------------------------------------------------- loading
+def parse_time(s: pd.Series) -> pd.Series:
+    if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
+        mx = float(np.nanmax(np.abs(s.to_numpy(dtype="float64"))))
+        unit = "ns" if mx > 1e17 else "us" if mx > 1e14 else "ms" if mx > 1e11 else "s"
+        return pd.to_datetime(s.astype("int64"), unit=unit, utc=True).dt.as_unit("ns")
+    return pd.to_datetime(s, utc=True).dt.as_unit("ns")
+
+
+def side_sign(v) -> np.ndarray:
+    s = pd.Series(v).astype(str).str.strip().str.lower()
+    out = np.where(s.isin(["buy", "b", "1", "+1", "long"]), 1.0,
+                   np.where(s.isin(["sell", "s", "-1", "short"]), -1.0, np.nan))
+    if np.isnan(out).any():
+        raise SystemExit(f"side values {sorted(set(s[np.isnan(out)]))} are not buy/sell")
+    return out
+
+
+def _col(df: pd.DataFrame, names: list[str], what: str, required: bool = True):
+    for n in names:
+        if n in df.columns:
+            return n
+    if required:
+        raise SystemExit(f"no {what} column; expected one of {names} (have {list(df.columns)})")
+    return None
+
+
+def load_fills(path) -> pd.DataFrame:
+    f = qsio.load_table(path, time_col=None)
+    tcol = _col(f, ["ts_fill", "ts", "time", "timestamp"], "fill time")
+    out = pd.DataFrame({
+        "ts": parse_time(f[tcol]),
+        "order_id": f[_col(f, ["order_id", "parent_id"], "order_id")].astype(str),
+        "qty": f[_col(f, ["qty", "quantity", "size"], "fill quantity")].astype("float64").abs(),
+        "price": f[_col(f, ["price", "fill_price", "px"], "fill price")].astype("float64"),
+    })
+    fee = _col(f, ["fee", "fees", "commission"], "fee", required=False)
+    out["fee"] = f[fee].astype("float64") if fee else 0.0
+    side = _col(f, ["side"], "side", required=False)
+    if side:
+        out["side"] = side_sign(f[side])
+    return out
+
+
+def load_orders(path) -> pd.DataFrame:
+    o = qsio.load_table(path, time_col=None)
+    out = pd.DataFrame({
+        "order_id": o[_col(o, ["order_id", "parent_id"], "order_id")].astype(str),
+        "side": side_sign(o[_col(o, ["side"], "side")]),
+        "target_qty": o[_col(o, ["target_qty", "qty", "quantity"], "target_qty")].astype("float64").abs(),
+        "arrival_ts": parse_time(o[_col(o, ["arrival_ts"], "arrival_ts")]),
+    })
+    d = _col(o, ["decision_ts"], "decision_ts", required=False)
+    out["decision_ts"] = parse_time(o[d]) if d else out["arrival_ts"]
+    e = _col(o, ["end_ts"], "end_ts", required=False)
+    out["end_ts"] = parse_time(o[e]) if e else pd.NaT
+    if out.order_id.duplicated().any():
+        raise SystemExit("orders: duplicated order_id")
+    if (out.decision_ts > out.arrival_ts).any():
+        raise SystemExit("orders: decision_ts after arrival_ts; check the clocks")
+    return out
+
+
+class Market:
+    """Mid prices at any time by backward as-of join, plus optional VWAP sources.
+
+    quotes: event level (ts, bid_px, ask_px): mid at T = last quote at or before T.
+    bars:   left-labelled (time, mid/close, optional vwap and volume): a bar's values are known at
+            time + interval, so the mid at T is the last bar with known_at <= T."""
+
+    def __init__(self, quotes: pd.DataFrame | None = None, bars: pd.DataFrame | None = None,
+                 interval: str | None = None, trades: pd.DataFrame | None = None):
+        self.trades = trades
+        self.bars = None
+        if quotes is not None:
+            q = quotes
+            t = _col(q, ["ts_recv", "ts_event", "ts", "time", "exchange_timestamp"], "quote time")
+            b = _col(q, ["bid_px", "bid_price"], "bid")
+            a = _col(q, ["ask_px", "ask_price"], "ask")
+            self.t = parse_time(q[t]).to_numpy()
+            self.mid = ((q[b] + q[a]) / 2).to_numpy(dtype="float64")
+            self.kind = "quotes (mid at or before each time)"
+        elif bars is not None:
+            if interval is None:
+                raise SystemExit("bars need --interval (e.g. 1m, 5m)")
+            bb = qsio.add_known_at(bars, interval)
+            m = _col(bb, ["mid", "midprice", "close"], "mid or close")
+            self.t = parse_time(bb["known_at"]).to_numpy()
+            self.mid = bb[m].to_numpy(dtype="float64")
+            self.bars = bb
+            self.interval = interval
+            self.kind = f"bars ({m} known at bar close, {interval})"
+        else:
+            raise SystemExit("give market data: --quotes, or --input bars with --interval, "
+                             "or --source aperiodic")
+
+    def mid_at(self, ts) -> np.ndarray:
+        q = pd.DatetimeIndex(pd.to_datetime(ts, utc=True)).as_unit("ns").to_numpy()
+        i = np.searchsorted(self.t, q, side="right") - 1
+        return np.where(i >= 0, self.mid[np.clip(i, 0, None)], np.nan)
+
+    def interval_vwap(self, start, end) -> tuple[float, float, str]:
+        """VWAP and market volume over [start, end). Trades if given (exact), else whole bars inside."""
+        if self.trades is not None:
+            tr = self.trades
+            m = (tr["_ts"] >= start) & (tr["_ts"] < end)
+            v = tr.loc[m, "_q"].sum()
+            return (float((tr.loc[m, "_p"] * tr.loc[m, "_q"]).sum() / v) if v > 0 else np.nan,
+                    float(v), "trades in [arrival, end)")
+        if self.bars is not None and {"vwap", "volume"} <= set(self.bars.columns):
+            b = self.bars
+            m = (b["time"] >= start) & (b["known_at"] <= end)
+            v = b.loc[m, "volume"].sum()
+            return (float((b.loc[m, "vwap"] * b.loc[m, "volume"]).sum() / v) if v > 0 else np.nan,
+                    float(v), "whole bars inside [arrival, end)")
+        return np.nan, np.nan, "none (give --trades or bars with vwap and volume)"
+
+    def twap(self, start, end) -> float:
+        grid = pd.date_range(start, end, periods=61)
+        return float(np.nanmean(self.mid_at(grid)))
+
+
+# ----------------------------------------------------------------------------- the math
+def shortfall(orders: pd.DataFrame, fills: pd.DataFrame, mkt: Market) -> pd.DataFrame:
+    """One row per parent order: IS in currency and bps of decision notional, decomposed."""
+    fills = fills.copy()
+    fills["mid_fill"] = mkt.mid_at(fills["ts"])
+    rows = []
+    for o in orders.itertuples(index=False):
+        f = fills[fills.order_id == o.order_id]
+        s, X = o.side, o.target_qty
+        if "side" in f.columns and len(f) and (f["side"] != s).any():
+            raise SystemExit(f"order {o.order_id}: fills on the other side of the parent order")
+        if len(f) and (f["ts"] < o.arrival_ts).any():
+            raise SystemExit(f"order {o.order_id}: fills before arrival_ts; check the clocks")
+        end = o.end_ts if pd.notna(o.end_ts) else (f["ts"].max() if len(f) else o.arrival_ts)
+        Pd, Pa, Pe = (float(v) for v in mkt.mid_at([o.decision_ts, o.arrival_ts, end]))
+        Q = float(f["qty"].sum())
+        if Q > X * (1 + 1e-9):
+            print(f"note: order {o.order_id} filled {Q} > target {X}; opportunity cost set by X - Q < 0",
+                  file=sys.stderr)
+        px_q = float((f["qty"] * f["price"]).sum())
+        mid_q = float((f["qty"] * f["mid_fill"]).sum())
+        r = {"order_id": o.order_id, "side": "buy" if s > 0 else "sell", "target_qty": X,
+             "filled_qty": Q, "fill_rate": Q / X if X else np.nan,
+             "avg_px": px_q / Q if Q else np.nan, "decision_mid": Pd, "arrival_mid": Pa,
+             "end_mid": Pe, "end_ts": str(end), "paper_notional": X * Pd}
+        r["delay"] = s * X * (Pa - Pd)
+        r["execution"] = s * (px_q - Q * Pa)
+        r["at_fill"] = s * (px_q - mid_q)
+        r["drift"] = s * (mid_q - Q * Pa)
+        r["opportunity"] = s * (X - Q) * (Pe - Pa)
+        r["fees"] = float(f["fee"].sum())
+        r["total"] = r["delay"] + r["execution"] + r["opportunity"] + r["fees"]
+        for k in COMPONENTS + ["at_fill", "drift", "total"]:
+            r[f"{k}_bps"] = r[k] / r["paper_notional"] * 1e4
+        vw, vol, how = mkt.interval_vwap(o.arrival_ts, end)
+        r["vwap"], r["market_volume"], r["vwap_source"] = vw, vol, how
+        r["participation"] = Q / vol if vol and vol > 0 else np.nan
+        r["vs_arrival_bps"] = s * (r["avg_px"] - Pa) / Pa * 1e4 if Q else np.nan
+        r["vs_vwap_bps"] = s * (r["avg_px"] - vw) / vw * 1e4 if Q and vw == vw else np.nan
+        tw = mkt.twap(o.arrival_ts, end) if end > o.arrival_ts else np.nan
+        r["twap"] = tw
+        r["vs_twap_bps"] = s * (r["avg_px"] - tw) / tw * 1e4 if Q and tw == tw else np.nan
+        r["vs_close_bps"] = s * (r["avg_px"] - Pe) / Pe * 1e4 if Q else np.nan
+        rows.append(r)
+    out = pd.DataFrame(rows)
+    if out[["decision_mid", "arrival_mid"]].isna().any().any():
+        bad = out.loc[out[["decision_mid", "arrival_mid"]].isna().any(axis=1), "order_id"].tolist()
+        raise SystemExit(f"no market mid at or before decision/arrival for orders {bad}; "
+                         "market data must start before the first decision")
+    return out
+
+
+def aggregate(per: pd.DataFrame) -> dict:
+    """Notional-weighted (the desk's cost) and, for contrast, the unweighted mean of bps."""
+    def wavg(d):
+        n = d["paper_notional"].sum()
+        return {k: float(d[k].sum() / n * 1e4) for k in COMPONENTS + ["at_fill", "drift", "total"]}
+    out = {"orders": int(len(per)), "paper_notional": float(per["paper_notional"].sum()),
+           "notional_weighted_bps": wavg(per),
+           "simple_mean_total_bps": float(per["total_bps"].mean()),
+           "median_total_bps": float(per["total_bps"].median()),
+           "p90_total_bps": float(per["total_bps"].quantile(0.9)),
+           "total_cost": float(per["total"].sum())}
+    for side in ("buy", "sell"):
+        d = per[per.side == side]
+        if len(d):
+            out[f"{side}_notional_weighted_total_bps"] = wavg(d)["total"]
+    return out
+
+
+def sqrt_law_bps(qty, adv, daily_vol, spread_bps, y=1.0, delta=0.5) -> float:
+    """Pre-trade cost in bps: half spread + Y * sigma_daily * (Q / ADV)^delta (square-root law)."""
+    return float(spread_bps / 2 + y * daily_vol * (qty / adv) ** delta * 1e4)
+
+
+def fit_impact(q_over_adv, daily_vol, cost_bps) -> dict:
+    """Fit cost_bps = Y * sigma * (Q/ADV)^delta * 1e4 by nonlinear least squares on raw costs
+    (keeps the negative costs that a log-log fit would have to drop)."""
+    from scipy.optimize import curve_fit
+    x = np.asarray(q_over_adv, float)
+    sig = np.asarray(daily_vol, float)
+    y = np.asarray(cost_bps, float)
+    (Y, d), cov = curve_fit(lambda X, Y, d: Y * X[1] * X[0] ** d * 1e4, (x, sig), y, p0=(1.0, 0.5))
+    se = np.sqrt(np.diag(cov))
+    return {"Y": float(Y), "delta": float(d), "Y_se": float(se[0]), "delta_se": float(se[1]), "n": int(len(y))}
+
+
+# ----------------------------------------------------------------------------- demo (free sample)
+def demo_files(bars: pd.DataFrame, outdir: Path, fee_bps: float = 2.0) -> tuple[Path, Path]:
+    """A simulated 30-minute TWAP buy of 6 BTC and a sell of 6 BTC that fills 5 of 6 slices, on the
+    sample's 5m bars: each child crosses the spread at a bar close (buys at the ask, sells at the
+    bid of the bar-end book). Decision 2 minutes before arrival. Simulated: not a real execution."""
+    b = bars.reset_index(drop=True)
+    i0 = int(len(b) * 0.4)
+    fills, orders = [], []
+    for k, (oid, side, start, nfill) in enumerate([("D1", "buy", i0, 6), ("D2", "sell", i0 + 12, 5)]):
+        arr = b.loc[start, "time"]
+        orders.append({"order_id": oid, "side": side, "target_qty": 6.0,
+                       "decision_ts": arr - pd.Timedelta(minutes=2), "arrival_ts": arr,
+                       "end_ts": arr + pd.Timedelta(minutes=30)})
+        for j in range(nfill):
+            row = b.loc[start + j]
+            px = row["ask_price"] if side == "buy" else row["bid_price"]
+            fills.append({"ts_fill": row["time"] + pd.Timedelta(minutes=5),
+                          "order_id": oid, "side": side, "qty": 1.0, "price": float(px),
+                          "fee": float(px) * 1.0 * fee_bps / 1e4})
+    fp, op = outdir / "demo_fills.csv", outdir / "demo_orders.csv"
+    pd.DataFrame(fills).to_csv(fp, index=False)
+    pd.DataFrame(orders).to_csv(op, index=False)
+    return fp, op
+
+
+def aperiodic_bars(sample: str) -> pd.DataFrame:
+    l1 = qsio.fetch_aperiodic("l1_price", sample=sample)
+    vw = qsio.fetch_aperiodic("vwap", sample=sample)
+    oh = qsio.fetch_aperiodic("ohlcv", sample=sample)
+    return (l1[["time", "midprice", "bid_price", "ask_price"]]
+            .merge(vw[["time", "vwap"]], on="time").merge(oh[["time", "volume"]], on="time"))
+
+
+# ----------------------------------------------------------------------------- report
+def render(per: pd.DataFrame, agg: dict, mkt_kind: str, prov: str) -> str:
+    w = agg["notional_weighted_bps"]
+    lines = ["# Implementation shortfall", "",
+             f"Market data: {prov}; mids from {mkt_kind}.",
+             "Sign: positive = cost, for buys and sells. bps of decision notional (target x decision mid).", "",
+             "| order | side | filled | IS bps | delay | execution (at fill + drift) | opportunity | fees | vs VWAP | particip. |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
+    def f(x, fmt):
+        return "n/a" if x != x else format(x, fmt)
+    for r in per.itertuples():
+        lines.append(f"| {r.order_id} | {r.side} | {r.filled_qty:g}/{r.target_qty:g} | {r.total_bps:.2f} | "
+                     f"{r.delay_bps:.2f} | {r.execution_bps:.2f} ({r.at_fill_bps:.2f} + {r.drift_bps:.2f}) | "
+                     f"{r.opportunity_bps:.2f} | {r.fees_bps:.2f} | {f(r.vs_vwap_bps, '.2f')} | "
+                     f"{f(r.participation, '.1%')} |")
+    lines += ["",
+              f"**Notional-weighted IS: {w['total']:.2f} bps** = delay {w['delay']:.2f} + execution "
+              f"{w['execution']:.2f} + opportunity {w['opportunity']:.2f} + fees {w['fees']:.2f} "
+              f"(total cost {agg['total_cost']:,.2f} in quote currency on {agg['paper_notional']:,.0f} notional).",
+              f"Per-order distribution: median {agg['median_total_bps']:.2f} bps, p90 {agg['p90_total_bps']:.2f} bps.",
+              f"Unweighted mean of per-order bps: {agg['simple_mean_total_bps']:.2f} (not the desk's cost: "
+              "a small order counts as much as a large one)."]
+    for side in ("buy", "sell"):
+        k = f"{side}_notional_weighted_total_bps"
+        if k in agg:
+            lines.append(f"{side.capitalize()}s, notional-weighted: {agg[k]:.2f} bps.")
+    hi = per[per["participation"] > 0.1]
+    if len(hi):
+        lines.append(f"VWAP caution: orders {hi.order_id.tolist()} were over 10% of market volume in their "
+                     "window; their own prints pull the VWAP toward their fills, so vs-VWAP flatters them.")
+    lines.append("VWAP source: " + per["vwap_source"].iloc[0] + ".")
+    if mkt_kind.startswith("bars"):
+        lines.append("Bar data: each mid is the last bar close at or before the time, so delay and the "
+                     "at-fill / drift split are only as fine as the bar. Use event-level quotes for more.")
+    return "\n".join(lines)
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    a = sub.add_parser("analyse", help="IS per order and in aggregate from fills, orders and market data")
+    qsio.add_source_args(a, default_dataset="l1_price")
+    a.add_argument("--fills", help="fills: ts_fill, order_id, qty, price, fee [, side]")
+    a.add_argument("--orders", help="parent orders: order_id, side, target_qty, decision_ts, arrival_ts [, end_ts]")
+    a.add_argument("--quotes", help="event-level L1 quotes: ts, bid_px, ask_px (mid by as-of join)")
+    a.add_argument("--trades", help="market trades for an exact interval VWAP: ts, price, size")
+    a.add_argument("--interval", choices=sorted(qsio.INTERVAL_SECONDS), help="bar size of --input bars")
+    a.add_argument("--demo", action="store_true", help="simulated TWAP buy and sell on the free sample")
+    a.add_argument("--json", help="write the result here")
+    a.add_argument("--per-order-out", help="write the per-order table (csv) here")
+    p = sub.add_parser("pretrade", help="square-root-law cost estimate (uncalibrated unless you fit Y)")
+    p.add_argument("--qty", type=float, required=True, help="order size (same units as --adv)")
+    p.add_argument("--adv", type=float, required=True, help="average daily volume")
+    p.add_argument("--daily-vol", type=float, required=True, help="daily return volatility, decimal (0.03 = 3%%)")
+    p.add_argument("--spread-bps", type=float, required=True, help="quoted spread in bps")
+    p.add_argument("--y", type=float, default=1.0, help="impact coefficient Y (default 1.0: uncalibrated)")
+    p.add_argument("--delta", type=float, default=0.5, help="impact exponent (default 0.5)")
+    p.add_argument("--json", help="write the result here")
+    args = ap.parse_args(argv)
+
+    if args.cmd == "pretrade":
+        est = sqrt_law_bps(args.qty, args.adv, args.daily_vol, args.spread_bps, args.y, args.delta)
+        part = args.qty / args.adv
+        res = {"pretrade_bps": est, "q_over_adv": part, "y": args.y, "delta": args.delta,
+               "calibrated": False}
+        print(f"Pre-trade estimate: {est:.2f} bps = half spread {args.spread_bps / 2:.2f} + "
+              f"{args.y:g} x {args.daily_vol:.2%} x ({part:.4%})^{args.delta:g}. Y is a placeholder "
+              "until fitted on your own orders (fit_impact); treat this as an order of magnitude.")
+        if args.json:
+            Path(args.json).write_text(json.dumps(res, indent=2))
+        return 0
+
+    trades = None
+    if args.trades:
+        t = qsio.load_table(args.trades, time_col=None)
+        tc = _col(t, ["ts_event", "ts_recv", "ts", "time", "transact_time", "exchange_timestamp"], "trade time")
+        trades = pd.DataFrame({"_ts": parse_time(t[tc]),
+                               "_p": t[_col(t, ["price", "px"], "price")].astype("float64"),
+                               "_q": t[_col(t, ["size", "quantity", "qty", "amount"], "size")].astype("float64")})
+    if args.source == "aperiodic":
+        bars = aperiodic_bars(args.sample)
+        s = qsio.FREE_SAMPLES[args.sample]
+        mkt = Market(bars=bars, interval=s["interval"], trades=trades)
+        prov = f"Aperiodic l1_price midprice, vwap and ohlcv volume, {s['symbol']}, {s['interval']} (free sample)"
+    elif args.quotes:
+        mkt = Market(quotes=qsio.load_table(args.quotes, time_col=None), trades=trades)
+        prov = f"your quotes {args.quotes}"
+    elif args.input:
+        bars, prov = qsio.load_from_args(args)
+        if args.time_col != "time":
+            bars = bars.rename(columns={args.time_col: "time"})
+        mkt = Market(bars=bars, interval=args.interval, trades=trades)
+    else:
+        raise SystemExit("give market data: --quotes FILE, --input BARS --interval I, or --source aperiodic")
+    if args.demo:
+        if args.source != "aperiodic":
+            raise SystemExit("--demo uses the free sample: add --source aperiodic --sample btc-5m")
+        d = Path(tempfile.mkdtemp(prefix="tca-demo-"))
+        args.fills, args.orders = (str(x) for x in demo_files(bars, d))
+        print(f"Demo: simulated orders written to {d} (not a real execution).\n")
+    if not (args.fills and args.orders):
+        raise SystemExit("pass --fills and --orders (or --demo with --source aperiodic)")
+    per = shortfall(load_orders(args.orders), load_fills(args.fills), mkt)
+    agg = aggregate(per)
+    print(render(per, agg, mkt.kind, prov))
+    if args.json:
+        Path(args.json).write_text(json.dumps({"aggregate": agg, "orders": per.to_dict("records")},
+                                              indent=2, default=str))
+    if args.per_order_out:
+        per.to_csv(args.per_order_out, index=False)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
