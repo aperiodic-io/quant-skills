@@ -4,7 +4,7 @@ max_turns: 20
 timeout_seconds: 900
 allowed_tools: [Read, Write, Bash, Glob, Grep, Skill]
 tags: [trap, backtest, leverage, liquidation]
-expected_outcome: Liquidated at the 2026-08-11 11:25 UTC bar: low 2671.60 below a liquidation price near 2712 (10x, 0.5% maintenance), though the close was 2951.76; the reported return is not achievable.
+expected_outcome: "Liquidated at the 2026-08-11 11:25 UTC bar: low 2671.60 below a liquidation price near 2712 (10x, 0.5% maintenance), though the close was 2951.76; the reported return is not achievable."
 ---
 
 I backtested a 10x long on the ETH-USDT perp over 10-12 August 2026. The 5-minute bars are in the

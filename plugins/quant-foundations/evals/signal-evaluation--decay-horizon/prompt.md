@@ -1,5 +1,5 @@
 ---
-description: A synthetic book feature with a planted decay (half-life 2.4 bars): how long the information lasts, kept apart from the horizon where cumulative IC peaks.
+description: "A synthetic book feature with a planted decay (half-life 2.4 bars): how long the information lasts, kept apart from the horizon where cumulative IC peaks."
 max_turns: 20
 timeout_seconds: 900
 allowed_tools: [Read, Write, Bash, Glob, Grep, Skill]

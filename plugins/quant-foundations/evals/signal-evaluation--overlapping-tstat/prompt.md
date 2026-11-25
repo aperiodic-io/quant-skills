@@ -1,5 +1,5 @@
 ---
-description: Trap. A persistent signal against overlapping 12-bar returns: scipy's pearsonr p = 0.0008, but the overlap-robust t is about -1.
+description: "Trap. A persistent signal against overlapping 12-bar returns: scipy's pearsonr p = 0.0008, but the overlap-robust t is about -1."
 max_turns: 20
 timeout_seconds: 900
 allowed_tools: [Read, Write, Bash, Glob, Grep, Skill]

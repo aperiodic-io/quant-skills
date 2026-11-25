@@ -2,7 +2,7 @@
 
 Skills a coding agent (Claude Code, Codex, Cursor, Gemini CLI and others) loads on its own when you
 ask it to check a backtest, compute a Sharpe ratio, validate a model, work with perp funding, test a
-pair or measure order flow. Each one fixes a mistake agents make without it, ships a test that
+pair or measure order flow. Each one targets a mistake that costs quants money, ships a test that
 reproduces a known answer, and is measured with and without the skill. They work on your own data.
 
 `MIT` · `12 skills` · `Agent Skills standard` · tested in Claude Code
@@ -20,6 +20,11 @@ Any agent     npx skills add aperiodic-io/quant-skills
 
 Then ask in plain words. "Is this backtest real?", "what's the Sharpe of these 5-minute returns?",
 "are these two cointegrated?" The agent picks the skill from its description.
+
+The skills carry three kinds of things an agent cannot reliably bring on its own: the rules of each
+venue as they are today (funding intervals that change, which price funding is paid on), what a
+dataset's columns actually mean (a bar stamped 00:00 is only known at 00:05), and scripts that give
+the exact number every time instead of a fresh derivation.
 
 ## Try it with no key
 
@@ -83,7 +88,9 @@ A skill gets in only when all of these hold:
    plugin and three times without. A skill ships when it scores at least 0.8 with it, improves the
    mean by at least 0.25, and makes no case worse.
 
-EVAL-TABLE
+| Skill | With | Without | Delta | Runs | Model | Date |
+|---|---|---|---|---|---|---|
+| _Filled in from `claude plugin eval` at release, for every skill, including any delta of zero._ | | | | | | |
 
 A skill whose improvement falls to zero on a new model gets rewritten or removed. How to write and
 prove a new one: [CONTRIBUTING.md](CONTRIBUTING.md).
