@@ -236,7 +236,12 @@ The table below is written by the `evals` workflow from its last run, for every 
 including any delta of zero.
 
 <!-- eval-table:start -->
-_No results yet: run the `evals` workflow (Actions > evals > Run workflow)._
+| Skill | haiku: with / without (delta) | Meets the bar on |
+|---|---|---|
+| `funding-carry` | 0.75 / 0.75 (+0.00) | none |
+
+- **haiku**: 1 run(s) per case per arm, 2026-11-25, Claude Code 2.1.332, US$0.09.
+- The bar: with >= 0.8, delta >= +0.25, and no case worse with the skill.
 <!-- eval-table:end -->
 
 A skill whose improvement falls to zero on a new model gets rewritten or removed. How to write and
