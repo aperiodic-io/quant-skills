@@ -43,8 +43,11 @@ cat <<EOF
 Done: $target now has the folder's history on main.
 
 Next, in the new repository:
-  - Settings > General: description, website https://aperiodic.io, topics (see LAUNCH.md).
-  - Settings > Social preview: upload assets/social-preview.png.
+  - Settings > General: description ("Quant research skills for coding agents, each tested
+    against a known answer. Backed by aperiodic.io."), website https://aperiodic.io, and topics:
+    agent-skills claude-code claude-skills codex quantitative-finance quant algorithmic-trading
+    backtesting market-microstructure statistical-arbitrage perpetual-futures funding-rate crypto
+  - Settings > Social preview: the 1280x640 image made before launch.
   - Turn on Actions so the known-answer tests run on every PR.
 
 Then, in commercials, a follow-up PR that removes the copy here:
