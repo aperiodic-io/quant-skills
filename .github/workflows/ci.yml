@@ -27,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
+      fail-fast: false  # one Python version failing must not hide the others' results
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
