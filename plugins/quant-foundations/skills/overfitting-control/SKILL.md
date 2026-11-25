@@ -8,6 +8,9 @@ description: >-
   is real, or cross-validates a model on financial time series.
 license: MIT
 compatibility: Python 3.11+ with numpy, pandas, scipy, scikit-learn; skfolio for CPCV
+metadata:
+  use-cases: improve-your-backtest find-new-alpha
+  example-prompt: "I tried 200 parameter sets. Is the best one's Sharpe real?"
 ---
 
 # Overfitting control

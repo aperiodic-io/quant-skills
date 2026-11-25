@@ -8,6 +8,10 @@ description: >-
   no-key BTC or NVDA perp sample to try an analysis on.
 license: MIT
 compatibility: Python 3.11+ with pandas and pyarrow; the aperiodic package (pip) to fetch
+metadata:
+  use-cases: load-and-clean-data
+  aperiodic-datasets: all
+  example-prompt: "Load Aperiodic's free BTC sample and tell me what each column means."
 ---
 
 # Aperiodic data (optional connector)

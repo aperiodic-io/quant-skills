@@ -8,6 +8,10 @@ description: >-
   reviewing features, signals or a backtest, or whenever a result looks too good.
 license: MIT
 compatibility: Python 3.11+ with numpy and pandas
+metadata:
+  use-cases: improve-your-backtest find-new-alpha
+  aperiodic-datasets: ohlcv flow
+  example-prompt: "Check these features for look-ahead before I backtest them."
 ---
 
 # Look-ahead audit

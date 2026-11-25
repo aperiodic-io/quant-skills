@@ -8,6 +8,10 @@ description: >-
   a backtest, a strategy PnL, an equity curve or a Sharpe, or asks whether a trading idea works.
 license: MIT
 compatibility: Python 3.11+ with numpy, pandas, scipy
+metadata:
+  use-cases: improve-your-backtest
+  aperiodic-datasets: ohlcv funding derivative_price l1_liquidity slippage
+  example-prompt: "Audit this backtest before I trust it: fill timing, fees, funding and liquidations."
 ---
 
 # Backtest audit

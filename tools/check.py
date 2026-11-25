@@ -190,6 +190,8 @@ def main() -> int:
     import subprocess
     if subprocess.run([sys.executable, str(ROOT / "tools" / "sync_shared.py"), "--check"]).returncode:
         errors.append("a skill's scripts/qsio.py differs from tools/shared/qsio.py")
+    if subprocess.run([sys.executable, str(ROOT / "tools" / "build_index.py"), "--check"]).returncode:
+        errors.append("skills.json or the README's use-cases section is out of date")
     if errors:
         print(f"G0 static checks: {len(errors)} problem(s)")
         print("\n".join(f"  - {e}" for e in errors))

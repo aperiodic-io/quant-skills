@@ -66,10 +66,16 @@ description: >-                    # third person; what it does, then "Use when 
   selection, and says which numbers to distrust. Use when someone shares a backtest, an equity
   curve or a Sharpe ratio, or asks whether a strategy result is real.
 license: MIT
+metadata:                          # read by tools/build_index.py into skills.json and the README
+  use-cases: improve-your-backtest # one or more ids from USE_CASES in tools/build_index.py
+  aperiodic-datasets: ohlcv funding derivative_price l1_liquidity slippage   # optional
+  example-prompt: "Audit this backtest before I trust it: fill timing, fees, funding and liquidations."
 ---
 ```
 
-Use only these keys. claude.ai rejects any other key with a hard error, and the repository has
+Use only these keys. After changing a skill's frontmatter, run `python3 tools/build_index.py`:
+`skills.json` and the README's "By use case" section are generated from it, and G0 fails when they
+are stale. claude.ai rejects any other key with a hard error, and the repository has
 to install everywhere.
 
 ## The gates
