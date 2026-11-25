@@ -113,7 +113,8 @@ def main(argv: list[str] | None = None) -> int:
         if beta is None:
             beta = float(np.polyfit(b, a, 1)[0])
         z = a - beta * b
-        what = f"{'log ' if not args.no_log else ''}{args.a} - {beta:.4f} x {args.b}"
+        lg = "" if args.no_log else "log "
+        what = f"{lg}{args.a} - {beta:.4f} x {lg}{args.b}"
     else:
         raise SystemExit("pass --col SPREAD, or --a and --b (and optionally --beta)")
     if np.isnan(z).any():

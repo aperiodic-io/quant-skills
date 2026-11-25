@@ -33,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qsio  # noqa: E402
 
 warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=np.exceptions.ComplexWarning)
 
 
 def engle_granger(y: np.ndarray, x: np.ndarray, maxlag: int | None = None,
@@ -81,11 +82,10 @@ def pair_report(a: np.ndarray, b: np.ndarray, alpha: float, maxlag, autolag) -> 
     naive = naive_adf_on_residuals(a, b, maxlag, "AIC" if autolag else None)
     rej = (ab["p"] < alpha, ba["p"] < alpha)
     verdict = ("cointegrated (both directions reject)" if all(rej) else
-               "fragile (only one direction rejects; check Johansen and a longer sample)" if any(rej)
+               "fragile (only one direction rejects: report both p-values, trust the larger)" if any(rej)
                else "not cointegrated")
     return {"eg_a_on_b": ab, "eg_b_on_a": ba, "naive_adf_on_residuals": naive,
-            "verdict": verdict, "corr_of_levels": float(np.corrcoef(a, b)[0, 1]),
-            "johansen": johansen(np.column_stack([a, b]))}
+            "verdict": verdict, "corr_of_levels": float(np.corrcoef(a, b)[0, 1])}
 
 
 def screen(df: pd.DataFrame, cols: list[str], alpha: float, maxlag, autolag) -> pd.DataFrame:
@@ -162,8 +162,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"- Engle-Granger {a} on {b}: t = {ab['t']:.2f}, MacKinnon p = {ab['p']:.4f} "
               f"(5% critical value {ab['crit_1_5_10'][1]:.2f}); hedge ratio {ab['beta']:.4f}.")
         print(f"- Engle-Granger {b} on {a}: t = {ba['t']:.2f}, MacKinnon p = {ba['p']:.4f}.")
-        print(f"- Johansen trace (2 series): rank {r['johansen']['rank']} at 5% "
-              f"(trace {r['johansen']['trace'][0]:.2f} vs {r['johansen']['crit95'][0]:.2f}).")
         if args.n_tested > 1:
             pb = min(1.0, max(ab["p"], ba["p"]) * args.n_tested)
             print(f"- Bonferroni over {args.n_tested} pairs tested: p = {pb:.4f}.")
@@ -184,6 +182,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"| rank <= {k} | {t:.2f} | {c:.2f} |")
         print(f"\n- **Cointegration rank at 5%: {j['rank']}.** First vector (normalised on {cols[0]}): "
               + ", ".join(f"{c} {v:.4f}" for c, v in zip(cols, j["first_vector_normalised"])) + ".")
+        print("- The trace test over-rejects in samples of a few hundred bars (about 1 in 10 "
+              "independent random-walk pairs at n = 500): confirm a basket out of sample.")
         out["johansen"] = j
     if args.json:
         Path(args.json).write_text(json.dumps(out, indent=2, default=str))

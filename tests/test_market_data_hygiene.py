@@ -64,7 +64,7 @@ def planted_bars():
     df.loc[500, "low"] = df.loc[500, "high"] * 1.01        # 2 OHLC violations
     df.loc[501, "high"] = df.loc[501, "low"] * 0.99
     df.loc[800, ["high", "close"]] = df.loc[800, "close"] * 1.05  # 1 bad print (jumps, reverts)
-    df.loc[801, "open"] = df.loc[800, "close"]
+    df.loc[801, ["open", "high"]] = df.loc[800, "close"]
     df = df.drop(index=list(range(1000, 1004)) + [1500])  # 5 missing bars in 2 gaps
     df = pd.concat([df, df.iloc[[10, 20, 30]]])           # 3 duplicated bar times, out of order
     df["volume"] = df["volume"].astype("float32")         # float32
@@ -76,10 +76,10 @@ def test_planted_bar_defects_are_all_flagged_with_exact_counts():
     r = rows(cd.check(planted_bars(), kind="bars", interval="5m"))
     print("\n" + "\n".join(f"{k}: {v['status']} {v['count']}" for k, v in r.items()))
     assert (r["timezone"]["status"], r["float64"]["status"]) == ("warn", "warn")
-    assert r["sorted"]["status"] == "fail" and r["sorted"]["count"] == 3
+    assert r["sorted"]["status"] == "fail" and r["sorted"]["count"] == 1  # the copies sit at the end
     assert r["duplicates"]["status"] == "fail" and r["duplicates"]["count"] == 3
     assert r["gaps"]["count"] == 5 and "2 gaps" in r["gaps"]["detail"]
-    assert r["zero_volume"]["count"] == 6 + 1  # the 6 planted, plus the duplicate of row... none
+    assert r["zero_volume"]["count"] == 6
     assert r["ohlc"]["status"] == "fail" and r["ohlc"]["count"] == 2
     assert r["stale"]["status"] == "warn" and r["stale"]["count"] >= 15
     assert r["bad_prints"]["count"] == 1
@@ -200,7 +200,7 @@ def test_property_no_right_row_from_the_future(seed):
 
 
 def test_exact_match_policy_and_tolerance():
-    left = pd.DataFrame({"time": pd.date_range("2025-01-01 00:55", periods=2, freq="5min", tz="UTC")})
+    left = pd.DataFrame({"time": pd.date_range("2025-05-01 00:55", periods=2, freq="5min", tz="UTC")})
     fund = hourly_funding(2)
     lk, rk = aj.known_at(left, "5m"), aj.known_at(fund, "1h")  # left known 01:00, 01:05; right 01:00, 02:00
     assert aj.asof_join(left, fund, left_known=lk, right_known=rk)["funding_rate"].iloc[0] == pytest.approx(1e-5)
@@ -239,7 +239,8 @@ def test_pandas_weekly_and_monthly_resample_label_on_the_right():
     w = h.resample("W").sum()
     print(f"\npandas resample('W') on hourly data from Thu 2025-05-01: first label {w.index[0]:%a %Y-%m-%d %H:%M}, "
           f"holding {int(w.iloc[0])} hours; resample('ME') label {h.resample('ME').sum().index[0]:%Y-%m-%d}")
-    assert w.index[0] == pd.Timestamp("2025-05-04", tz="UTC") and int(w.iloc[0]) == 73
+    # stamped Sunday 00:00 but holding all of Sunday: the bar is known only at Monday 00:00
+    assert w.index[0] == pd.Timestamp("2025-05-04", tz="UTC") and int(w.iloc[0]) == 96
     ours, _ = rb.resample_bars(pd.DataFrame({"time": h.index, "volume": h.values}), "1h", "1w", keep_partial=True)
     assert ours["time"].iloc[0] == pd.Timestamp("2025-04-28", tz="UTC")  # Monday open
 

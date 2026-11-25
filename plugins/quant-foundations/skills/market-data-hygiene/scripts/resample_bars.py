@@ -50,7 +50,7 @@ def resample_bars(df: pd.DataFrame, src: str, dst: str, *, time_col: str = "time
                              f"mark, index, funding, open interest), --sum (flows, counts) or --mean")
     t = pd.to_datetime(df[time_col], utc=True)
     if dst == "1w":
-        bucket = (t - pd.to_timedelta(t.dt.dayofweek, unit="D")).dt.floor("D")  # Monday 00:00 UTC
+        bucket = (t - pd.to_timedelta(t.dt.day_of_week, unit="D")).dt.floor("D")  # Monday 00:00 UTC
     else:
         bucket = t.dt.floor(qsio.interval_timedelta(dst))
     g = df.assign(**{time_col: bucket}).groupby(time_col, sort=True)
