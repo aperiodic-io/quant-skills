@@ -4,8 +4,10 @@ name: evals
 # each model, and the README's results table is rebuilt from what came out.
 #
 # Started by hand: Actions > evals > Run workflow. It needs the ANTHROPIC_API_KEY repository
-# secret and costs money: roughly US$30 to US$100 per model at three runs per case, judged from
-# the pilot runs. `max_cost_usd` caps each plugin's run on each model.
+# secret and costs money. 47 cases x 3 runs x 2 arms is 282 agent runs per model; from the pilot
+# runs, expect roughly US$60 to US$140 on Opus, less on Sonnet and much less on Haiku.
+# `max_cost_usd` is a ceiling per plugin and model, sized for the largest plugin
+# (quant-foundations, 24 cases); a run that hits it is marked partial in the table.
 #
 # GitHub's runners do not run as root, so `claude plugin eval` can confine the agents' shell with
 # bubblewrap; a root container cannot (Bash gets a read-only working directory there).
@@ -24,7 +26,7 @@ on:
         default: ""
       max_cost_usd:
         description: "Cost ceiling per plugin and model, in US$"
-        default: "15"
+        default: "80"
       open_pr:
         description: "Open a pull request with the updated README table"
         type: boolean
