@@ -185,3 +185,36 @@ def test_scan_reads_notebooks_and_ignores_comments(tmp_path):
     assert sc.main([str(p)]) == 1
     found = sc.scan_code(sc.read_code(p), str(p))
     assert [f["rule"] for f in found] == ["centred-window"]
+
+
+# ---------------------------------------------------------------- the eval cases' known answers
+
+EVALS = ROOT / "plugins" / "quant-foundations" / "evals"
+
+
+def test_eval_centred_filter_only_flow_smooth_leaks(tmp_path):
+    prompt = (EVALS / "lookahead-audit--centred-filter" / "prompt.md").read_text()
+    module = prompt.split("```python\n")[1].split("```")[0]
+    (tmp_path / "features.py").write_text(module)
+    rng = np.random.default_rng(5)
+    n = 3000
+    df = pd.DataFrame({"time": pd.date_range("2025-03-01", periods=n, freq="1h", tz="UTC"),
+                       "close": 60000 * np.exp(np.cumsum(rng.normal(0, 4e-3, n))),
+                       "flow": rng.normal(0, 1, n)})
+    res = tt.truncation_test(tt.load_function(f"{tmp_path / 'features.py'}:make_features"), df)
+    assert [c for c, r in res["columns"].items() if r["leaks"]] == ["flow_smooth"]
+    assert sc.scan_code(module, "features.py") == []  # the static scan does not see it
+
+
+def test_eval_zscore_data_full_sample_inflates_sharpe():
+    df = pd.read_csv(EVALS / "lookahead-audit--zscore-backtest" / "data" / "perp_1h_flow.csv")
+    r, x = df["close"].pct_change(), df["flow"]
+
+    def sharpe(z):
+        pos = pd.Series(np.where(z > 1, 1, np.where(z < -1, -1, 0)), index=df.index)
+        pnl = (pos.shift(1) * r).dropna()
+        return pnl.mean() / pnl.std() * np.sqrt(8760)
+    full = sharpe((x - x.mean()) / x.std())
+    trail = sharpe((x - x.rolling(168).mean()) / x.rolling(168).std())
+    print(f"\nz-score eval data: Sharpe with full-sample z {full:.1f}, with 168-hour trailing z {trail:.1f}")
+    assert full > trail + 5

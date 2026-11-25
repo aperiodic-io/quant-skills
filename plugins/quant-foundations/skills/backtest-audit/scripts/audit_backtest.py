@@ -440,6 +440,10 @@ def markdown(a: dict) -> str:
     s = a["recomputed"]
     out = ["# Backtest audit", "", f"Data: {a['data']}", "",
            f"**Verdict: {a['verdict']}** ({a['fails']} fail, {a['warns']} warn)", "",
+           "The verdict says whether the backtest's numbers can be believed, not whether the strategy "
+           f"pays. Recomputed: net total return {s['total_return_net']:.2%}, net Sharpe "
+           f"{rp.fmt(s['sharpe_net'])}, break-even {rp.fmt(a['breakeven']['breakeven_cost_bps_per_side'])} "
+           "bp per side.", "",
            "| # | Check | Status | Evidence |", "|---|---|---|---|"]
     for r in a["checks"]:
         ev = r["evidence"] + (f" -> {r['handoff']}" if r["handoff"] and r["status"] != PASS else "")
