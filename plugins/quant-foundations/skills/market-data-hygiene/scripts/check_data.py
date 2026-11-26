@@ -78,10 +78,12 @@ def parse_time(s: pd.Series):
         if str(tz) != "UTC":
             return s.dt.tz_convert("UTC"), "warn", f"timezone {tz}; converted to UTC"
         return s, "pass", "tz-aware UTC"
-    if pd.api.types.is_integer_dtype(s):
+    if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
+        # integers or floats (a CSV epoch column with a NaN reads as float): pd.to_datetime alone would
+        # read them as nanoseconds and put 2025 in 1970
         mx = s.abs().max()
         unit = "ns" if mx > 1e17 else "us" if mx > 1e14 else "ms" if mx > 1e11 else "s"
-        return pd.to_datetime(s, unit=unit, utc=True), "warn", f"epoch integers, read as {unit}; check the unit"
+        return pd.to_datetime(s, unit=unit, utc=True), "warn", f"epoch numbers, read as {unit}; check the unit"
     first = str(s.dropna().iloc[0]) if s.notna().any() else ""
     t = pd.to_datetime(s, utc=True, errors="coerce", format="mixed")
     bad = int(t.isna().sum() - s.isna().sum())
@@ -121,6 +123,9 @@ def check(df: pd.DataFrame, *, kind: str = "auto", interval: str | None = None,
     missing = [n for n in REQUIRED[kind] if col(df, n) is None]
     if kind == "bars" and tcol:
         missing += [c for c in ("open", "high", "low", "close") if c not in df.columns and "close" in df.columns]
+    if len(df) == 0:
+        rep.add("schema", "fail", 1, f"{kind}: the file has no rows")
+        return rep
     if tcol is None or missing:
         rep.add("schema", "fail", len(missing) + (tcol is None),
                 f"{kind}: missing {(['a time column'] if tcol is None else []) + missing}; rename to the "
@@ -141,14 +146,17 @@ def check(df: pd.DataFrame, *, kind: str = "auto", interval: str | None = None,
             "sort deliberately and find out why" if back else f"non-decreasing '{tcol}'")
 
     # duplicates: bars by time; trades by trade id, never by timestamp
-    if kind in ("bars", "funding") and interval:
-        d = int(t.duplicated().sum())
+    keys = [k for k in ("venue", "symbol") if k in df.columns]
+    if kind == "bars" or (kind == "funding" and interval):
+        d = int(pd.concat([df[keys], t.rename("_t")], axis=1).duplicated().sum())
+        per = f" per {'/'.join(keys)}" if keys else ""
         rep.add("duplicates", "fail" if d else "pass", d,
-                f"{d} repeated bar times; decide which copy is right, do not keep the first blindly" if d else "unique bar times")
+                f"{d} repeated bar times{per}; decide which copy is right, do not keep the first blindly"
+                if d else f"unique bar times{per}")
     elif kind == "trades":
         idc = col(df, "trade_id")
         if idc:
-            d = int(df[idc].duplicated().sum())
+            d = int(df[keys + [idc]].duplicated().sum())  # ids are unique per venue and symbol
             same_ts = int(t.duplicated().sum())
             rep.add("duplicates", "fail" if d else "pass", d,
                     f"{d} repeated {idc}; {same_ts} trades share a timestamp with another (normal: "
@@ -165,9 +173,15 @@ def check(df: pd.DataFrame, *, kind: str = "auto", interval: str | None = None,
         tu = t.drop_duplicates().sort_values()
         off = int(((tu - tu.dt.floor("D")) % step != pd.Timedelta(0)).sum())
         expected = int((tu.iloc[-1] - tu.iloc[0]) / step) + 1
-        gaps = tu.diff()[tu.diff() > step]
-        miss = int(sum((g / step) - 1 for g in gaps))
-        ex = ", ".join(f"{tu.loc[i] - g + step:%Y-%m-%d %H:%M} ({int(g / step) - 1} bars)"
+        if keys and df[keys].drop_duplicates().shape[0] > 1:
+            rep.add("symbols", "warn", int(df[keys].drop_duplicates().shape[0]),
+                    f"several {'/'.join(keys)} in one file: gaps and labels below are on the union of "
+                    "their times; run the check on each one separately")
+        # a step of 1.5 intervals or more is a gap (an off-grid stamp is the grid check's job, and
+        # calendar months vary from 28 to 31 days around the 30.4-day '1mo')
+        gaps = tu.diff()[tu.diff() >= 1.5 * step]
+        miss = int(sum(round(g / step) - 1 for g in gaps))
+        ex = ", ".join(f"{tu.loc[i] - g + step:%Y-%m-%d %H:%M} ({round(g / step) - 1} bars)"
                        for i, g in list(gaps.items())[:3])
         rep.add("gaps", "warn" if miss else "pass", miss,
                 f"{miss} missing bars in {len(gaps)} gaps of {expected} expected on a 24/7 calendar"
@@ -275,13 +289,17 @@ def check(df: pd.DataFrame, *, kind: str = "auto", interval: str | None = None,
 
 def label_from_reference(df, ref, step):
     """Compare closes with a reference whose `time` is known to be the bar OPEN (e.g. Binance kline open_time)."""
+    if not {"time", "close"} <= set(ref.columns) or "close" not in df.columns:
+        return "bar_label", "warn", 1, "the reference needs `time` (bar OPEN) and `close`, and the file a `close`"
     r = ref.copy()
     r["time"] = parse_time(r["time"])[0]
     a = df[["_t", "close"]].rename(columns={"_t": "time"})
     same = a.merge(r[["time", "close"]], on="time", suffixes=("", "_ref"))
     shifted = a.assign(time=a["time"] - step).merge(r[["time", "close"]], on="time", suffixes=("", "_ref"))
-    s1 = (same.close == same.close_ref).mean() if len(same) else 0.0
-    s2 = (shifted.close == shifted.close_ref).mean() if len(shifted) else 0.0
+    # equal up to float32 rounding (a float32 close of 96000.1 reads back as 96000.1015625)
+    eq = lambda m: np.isclose(m.close.astype(float), m.close_ref.astype(float), rtol=2e-7, atol=0)  # noqa: E731
+    s1 = eq(same).mean() if len(same) else 0.0
+    s2 = eq(shifted).mean() if len(shifted) else 0.0
     if s1 > 0.95:
         return "bar_label", "pass", 0, f"LEFT-labelled: closes match the reference at the same time on {s1:.0%} of {len(same)} bars"
     if s2 > 0.95:

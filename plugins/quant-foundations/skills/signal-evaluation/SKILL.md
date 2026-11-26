@@ -32,7 +32,9 @@ Use your own data: pass `--input file.parquet` with columns `time` (bar open, UT
 left-labelled; `--time-col` for another name), `close` (`--price-col`), and one or more signal
 columns (`--signal name`, repeatable). If you have returns instead of prices, `--ret-col ret`
 must hold the return OVER each bar (close of the previous bar to the close of this one). For a
-panel, add `--asset-col asset` (cross-sectional rank IC per date). Or try it on Aperiodic's free
+panel, add `--asset-col asset` (cross-sectional rank IC per date). `--ret-col` wins over a `close`
+column in the same file. Missing bars are filled with NaN rows (the script says how many) so that
+"h bars ahead" is always h bars of time. Or try it on Aperiodic's free
 sample (no key, no signup; this repository is published by Aperiodic):
 `--source aperiodic --sample btc-5m --dataset flow --signal volume_delta` (BTC-USDT perp,
 Binance, 5m, May 2025; the close is fetched from `ohlcv`).

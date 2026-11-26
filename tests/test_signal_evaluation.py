@@ -181,3 +181,92 @@ def test_btc_volume_delta_same_bar_vs_forward(capsys):
               f"h=48 {p[48]['ic']:.4f} (HAC t {p[48]['t_hac']:.2f}, non-overlapping t "
               f"{p[48]['t_nonoverlap']:.2f}, n {p[48]['n_nonoverlap']}); sign rule break-even "
               f"{res['turnover']['sign_rule_breakeven_bps_per_side']:.3f} bp per side")
+
+
+# ----------------------------------------------------------------------------- regressions
+def _bars(n=400, seed=11):
+    rng = np.random.default_rng(seed)
+    t = pd.date_range("2026-01-01", periods=n, freq="5min", tz="UTC")
+    close = 100 * np.exp(np.cumsum(rng.standard_normal(n) * 1e-3))
+    return pd.DataFrame({"time": t, "close": close, "sig": rng.standard_normal(n)})
+
+
+def test_explicit_ret_col_wins_over_close():
+    """--ret-col was ignored whenever the file also had a `close` column."""
+    df = _bars()
+    df["ret"] = df["sig"] * 1e-3  # the return over each bar IS the signal: same-bar IC 1
+    res = ic.evaluate(df, "sig", ret_col="ret", horizons=(1,), decay_lags=3)
+    assert res["contemporaneous"]["ic"] == pytest.approx(1.0)
+
+
+def test_nonoverlapping_subsample_is_every_hth_bar_in_time():
+    """With NaN signal rows, every h-th VALID row is not every h-th bar: windows overlapped."""
+    df = _bars(n=600)
+    df.loc[df.index % 7 == 3, "sig"] = np.nan
+    h = 6
+    res = ic.evaluate(df, "sig", horizons=(h,), decay_lags=3)
+    f = ic.forward_returns(df["close"], None, h)
+    ok = df["sig"].notna() & f.notna()
+    pos = np.flatnonzero(ok.to_numpy())
+    keep = pos[(pos - pos[0]) % h == 0]
+    expect = ic.slope_t(df["sig"].to_numpy()[keep], f.to_numpy()[keep], 0)
+    assert np.all(np.diff(keep) % h == 0)
+    assert res["predictive"][0]["n_nonoverlap"] == len(keep)
+    assert res["predictive"][0]["t_nonoverlap"] == pytest.approx(expect["t_hac"], rel=1e-12)
+
+
+def test_missing_bars_do_not_stretch_forward_returns(tmp_path, capsys):
+    """Forward returns are row shifts; a missing bar made "1 bar ahead" span 10 minutes."""
+    df = _bars()
+    full = tmp_path / "full.csv"
+    gappy = tmp_path / "gappy.csv"
+    df.to_csv(full, index=False)
+    df.drop(index=[100, 200]).to_csv(gappy, index=False)
+    ic.main(["--input", str(gappy), "--signal", "sig", "--interval", "5m", "--horizons", "1",
+             "--json", str(tmp_path / "g.json")])
+    assert "2 missing 5m bars" in capsys.readouterr().err
+    import json
+    got = json.loads((tmp_path / "g.json").read_text())[0]["predictive"][0]
+    ref = df.copy()
+    ref.loc[[100, 200], ["close", "sig"]] = np.nan
+    want = ic.evaluate(ref, "sig", horizons=(1,), decay_lags=3)["predictive"][0]
+    assert got["n"] == want["n"] == len(df) - 1 - 4  # each gap loses the bar before and itself
+    assert got["ic"] == pytest.approx(want["ic"], rel=1e-12)
+
+
+def test_panel_cli_loads_a_panel_file(tmp_path, capsys):
+    """qsio.load_table rejects repeated timestamps, so --asset-col could never run from a file."""
+    rng = np.random.default_rng(12)
+    t = pd.date_range("2026-01-01", periods=60, freq="1D", tz="UTC")
+    df = pd.DataFrame([(d, f"A{a}", rng.standard_normal(), 100 + rng.standard_normal())
+                       for d in t for a in range(6)], columns=["time", "asset", "sig", "close"])
+    path = tmp_path / "panel.csv"
+    df.to_csv(path, index=False)
+    assert ic.main(["--input", str(path), "--signal", "sig", "--asset-col", "asset",
+                    "--interval", "1d", "--horizons", "1,5"]) == 0
+    assert "Cross-sectional rank IC over 6 assets" in capsys.readouterr().out
+    pd.concat([df, df.iloc[:1]]).to_csv(path, index=False)
+    with pytest.raises(SystemExit, match="duplicated"):
+        ic.main(["--input", str(path), "--signal", "sig", "--asset-col", "asset", "--interval", "1d"])
+
+
+@pytest.mark.parametrize("extra, msg", [(["--price-col", "px"], "no price column 'px'"),
+                                         (["--ret-col", "nope"], "no column 'nope'"),
+                                         (["--interval", "2h"], "unknown --interval"),
+                                         (["--horizons", "0,3"], ">= 1 bar")])
+def test_cli_bad_arguments_say_what_to_fix(tmp_path, extra, msg):
+    path = tmp_path / "b.csv"
+    _bars().to_csv(path, index=False)
+    argv = ["--input", str(path), "--signal", "sig", "--interval", "5m"] + extra
+    with pytest.raises(SystemExit, match=msg):
+        ic.main(argv)
+
+
+def test_half_life_fit_skips_missing_lags_and_flags_extrapolation():
+    k = np.arange(1, 9)
+    ic_k = 0.05 * 0.5 ** ((k - 1) / 2.0)
+    ic_k[-1] = np.nan
+    r = ic.fit_half_life(k, ic_k, np.full(8, 5.0))
+    assert r["half_life_bars"] == pytest.approx(2.0, rel=1e-6) and r["note"] == ""
+    slow = ic.fit_half_life(k, 0.05 * 0.5 ** ((k - 1) / 50.0), np.full(8, 5.0))
+    assert slow["half_life_bars"] > 8 and "beyond" in slow["note"]

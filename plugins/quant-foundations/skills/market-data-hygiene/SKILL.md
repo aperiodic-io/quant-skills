@@ -63,13 +63,16 @@ repository is published by Aperiodic): `--source aperiodic --sample btc-5m --dat
    python3 scripts/resample_bars.py --input bars_5m.parquet --from 5m --to 1h --out bars_1h.parquet
    ```
    Snapshot columns (mark, index, funding, open interest) need `--last col`; unknown columns are
-   refused until you say how to aggregate them. Incomplete buckets are dropped and counted.
+   refused until you say how to aggregate them. Incomplete buckets (a NaN placeholder row counts as
+   missing) are dropped and counted; `--to 1mo` is calendar months. Off-grid or duplicated source
+   times are refused.
 8. **Join point-in-time**: every table is joined on when its values were known, backward only:
    ```bash
    python3 scripts/asof_join.py --left bars_5m.parquet --left-interval 5m \
      --right funding_1h.parquet --right-interval 1h --latency 0s --out bars_funding.parquet
    ```
-   Bars are known at `time + interval`; event tables at `ts_recv` if present, else `ts_event`. Set
+   Bars are known at `time + interval`; event tables at `ts_recv` if present, else `ts_event`. A
+   table whose clock is `time` needs its `--*-interval` (or `--*-time time` if it is an event time). Set
    `--latency` to your real delay between seeing a value and acting on it; `--tolerance` drops
    stale matches. In code: `from asof_join import asof_join, known_at`. A value in force at an
    instant T (a funding settlement, a fill) is the bar that ENDS at T, stamped T - interval.

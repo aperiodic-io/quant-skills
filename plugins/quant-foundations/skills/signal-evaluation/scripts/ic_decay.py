@@ -73,6 +73,9 @@ def slope_t(x, y, lags: int = 0, kernel: str = "uniform") -> dict:
     se_hac = math.sqrt(n * lrv) / sxx if lrv > 0 else float("nan")
     se_naive = math.sqrt(float(u @ u) / (n - 2) / sxx)
     ic = float(np.corrcoef(x, y)[0, 1])
+    if se_naive == 0:  # y is an exact linear function of x: no residual, no t-stat
+        return dict(n=n, ic=ic, slope=b, t_hac=float("nan"), t_naive=float("nan"),
+                    se_ratio=float("nan"), kernel=used)
     return dict(n=n, ic=ic, slope=b, t_hac=b / se_hac, t_naive=b / se_naive,
                 se_ratio=se_hac / se_naive, kernel=used)
 
@@ -104,7 +107,10 @@ def forward_returns(price: pd.Series | None, ret1: pd.Series | None, h: int, lat
 
 
 def one_bar_returns(price: pd.Series | None, ret1: pd.Series | None) -> pd.Series:
-    return price.astype(float).pct_change() if price is not None else ret1.astype(float)
+    if price is None:
+        return ret1.astype(float)
+    p = price.astype(float)
+    return p / p.shift(1) - 1.0  # not pct_change(): it used to pad a missing price over the gap
 
 
 # ----------------------------------------------------------------------------- evaluation
@@ -112,8 +118,9 @@ def evaluate(df: pd.DataFrame, signal: str, *, price_col: str | None = "close",
              ret_col: str | None = None, horizons=(1, 3, 6, 12, 24, 48), latency: int = 0,
              decay_lags: int = 24, quantiles: int = 5, bucket_window: int = 2000,
              kernel: str = "uniform") -> dict:
-    price = df[price_col] if price_col and price_col in df else None
     ret1 = df[ret_col] if ret_col else None
+    # an explicit --ret-col wins over a `close` column that happens to be in the file too
+    price = df[price_col] if ret1 is None and price_col and price_col in df else None
     if price is None and ret1 is None:
         raise ValueError(f"need a price column ('{price_col}') or --ret-col")
     s = df[signal].astype(float)
@@ -134,7 +141,9 @@ def evaluate(df: pd.DataFrame, signal: str, *, price_col: str | None = "close",
         x, y = s[m].to_numpy(), f[m].to_numpy()
         a = ic_with_ci(x, y, h - 1, kernel)
         rk = slope_t(_rank(x), _rank(y), h - 1, kernel)
-        idx = np.arange(0, len(x), h)
+        # every h-th BAR in time (not every h-th valid row: with NaNs in between those overlap)
+        pos = np.flatnonzero(m.to_numpy())
+        idx = np.flatnonzero((pos - pos[0]) % h == 0) if len(pos) else pos
         no = slope_t(x[idx], y[idx], 0, kernel)
         rows.append(dict(h=h, n=a["n"], ic=a["ic"], ci_low=a["ci_low"], ci_high=a["ci_high"],
                          rank_ic=rk["ic"], t_hac=a["t_hac"], t_rank_hac=rk["t_hac"],
@@ -197,13 +206,21 @@ def fit_half_life(k, ic, t) -> dict:
     if len(k) < 3 or not np.isfinite(t[0]) or abs(t[0]) < 2:
         return dict(half_life_bars=float("nan"), A=float("nan"), lam=float("nan"),
                     note="IC at one bar ahead is not distinguishable from zero (|t| < 2): no decay to fit")
+    ok = np.isfinite(ic)
+    k, ic = k[ok], ic[ok]
+    if len(k) < 3:
+        return dict(half_life_bars=float("nan"), A=float("nan"), lam=float("nan"),
+                    note="fewer than 3 lags with an IC: no decay to fit")
     f = lambda kk, A, lam: A * np.exp(-lam * (kk - 1))
     try:
         (A, lam), _ = optimize.curve_fit(f, k, ic, p0=(ic[0], 0.3),
                                          bounds=([-1.0, 1e-6], [1.0, 20.0]))
     except RuntimeError:
         return dict(half_life_bars=float("nan"), A=float("nan"), lam=float("nan"), note="fit failed")
-    return dict(half_life_bars=float(math.log(2) / lam), A=float(A), lam=float(lam), note="")
+    hl = float(math.log(2) / lam)
+    note = (f"half-life is beyond the {int(k.max())} lags fitted (extrapolated); raise --decay-lags"
+            if hl > k.max() else "")
+    return dict(half_life_bars=hl, A=float(A), lam=float(lam), note=note)
 
 
 def evaluate_panel(df: pd.DataFrame, signal: str, asset_col: str, time_col: str = "time", *,
@@ -212,7 +229,7 @@ def evaluate_panel(df: pd.DataFrame, signal: str, asset_col: str, time_col: str 
     """Cross-sectional rank IC per date, then its mean with a HAC t-stat (h-1 lags)."""
     df = df.sort_values([asset_col, time_col]).copy()
     g = df.groupby(asset_col, group_keys=False)
-    df["_r1"] = g[price_col].pct_change()
+    df["_r1"] = df[price_col] / g[price_col].shift(1) - 1.0
     out = dict(signal=signal, panel=True, assets=int(df[asset_col].nunique()))
 
     def daily_ic(col):
@@ -238,6 +255,8 @@ def evaluate_panel(df: pd.DataFrame, signal: str, asset_col: str, time_col: str 
 
 def _mean_t(v: np.ndarray, lags: int, kernel: str) -> float:
     v = np.asarray(v, float)
+    if len(v) < 10:  # as slope_t: too few dates for a t-stat
+        return float("nan")
     d = v - v.mean()
     lrv = long_run_var(d, lags, kernel)
     if lrv <= 0:
@@ -277,6 +296,7 @@ def markdown(res: dict, interval: str, prov: str) -> str:
     out += ["", f"**Decay:** IC vs the one-bar return k bars ahead: k=1 {_f(d1['ic'], 4)} (t {_f(d1['t'], 1)})"
             + "".join(f", k={d['k']} {_f(d['ic'], 4)}" for d in res["decay"][1:6]) + ". "
             + (f"Half-life {_f(hl['half_life_bars'], 2)} bars ({_f(hl['half_life_bars'] * qsio.INTERVAL_SECONDS[interval] / 60, 1)} min)."
+               + (f" Note: {hl['note']}." if hl["note"] else "")
                if math.isfinite(hl["half_life_bars"]) else hl["note"] + "."), ""]
     q = res["quantiles"]
     out += [f"**Quantiles** (h = {q['horizon']}, buckets from the trailing {q['window']} bars): "
@@ -292,6 +312,37 @@ def markdown(res: dict, interval: str, prov: str) -> str:
             f"Horizons tried: {res['horizons_tried']}. Report all of them; if one is picked after "
             "looking, deflate it (overfitting-control)."]
     return "\n".join(out)
+
+
+def _load_panel(path: str, time_col: str, asset_col: str) -> pd.DataFrame:
+    """A panel repeats each time once per asset: sorted and unique per (asset, time), not overall."""
+    try:
+        df = qsio.load_table(path, time_col=time_col, keys=(asset_col,))
+    except (ValueError, FileNotFoundError) as exc:
+        raise SystemExit(str(exc)) from exc
+    for col in (time_col, asset_col):
+        if col not in df.columns:
+            raise SystemExit(f"no column '{col}'; columns: {list(df.columns)[:20]}")
+    return df
+
+
+def _regular_grid(df: pd.DataFrame, time_col: str, interval: str) -> pd.DataFrame:
+    """Forward returns are counted in rows, so a missing bar would make "h bars ahead" span h+1
+    bars of time. Reindex onto the full bar grid (missing bars become NaN rows) and say so."""
+    step = pd.Timedelta(seconds=qsio.INTERVAL_SECONDS[interval])
+    t = pd.to_datetime(df[time_col], utc=True)
+    off = (t - t.iloc[0]) % step
+    if (off != pd.Timedelta(0)).any():
+        raise SystemExit(f"'{time_col}' is not on a {interval} grid ({int((off != pd.Timedelta(0)).sum())} "
+                         "stamps off it): check --interval, or resample the bars first")
+    grid = pd.date_range(t.iloc[0], t.iloc[-1], freq=step)
+    missing = len(grid) - len(t)
+    if missing:
+        print(f"note: {missing} missing {interval} bars between {grid[0]} and {grid[-1]}; filled with "
+              "NaN so forward returns stay h bars of time (returns across a gap are dropped)",
+              file=sys.stderr)
+        df = df.set_index(t).reindex(grid).rename_axis(time_col).drop(columns=time_col).reset_index()
+    return df
 
 
 def main(argv=None) -> int:
@@ -313,7 +364,10 @@ def main(argv=None) -> int:
     p.add_argument("--asset-col", help="panel: asset column; gives cross-sectional rank IC per date")
     p.add_argument("--json", help="write results as JSON here")
     args = p.parse_args(argv)
-    df, prov = qsio.load_from_args(args)
+    if args.asset_col and args.source == "file" and args.input:
+        df, prov = _load_panel(args.input, args.time_col, args.asset_col), f"your file {args.input}"
+    else:
+        df, prov = qsio.load_from_args(args)
     if args.source == "aperiodic":
         args.interval = args.interval or qsio.FREE_SAMPLES[args.sample]["interval"]
         if args.price_col not in df.columns:
@@ -322,10 +376,25 @@ def main(argv=None) -> int:
             prov += " + ohlcv close"
     if not args.interval:
         raise SystemExit("pass --interval (e.g. 5m)")
-    hz = [int(h) for h in args.horizons.split(",")]
-    for sig in args.signal:
-        if sig not in df.columns:
-            raise SystemExit(f"no column '{sig}'; columns: {list(df.columns)[:20]}")
+    if args.interval not in qsio.INTERVAL_SECONDS:
+        raise SystemExit(f"unknown --interval '{args.interval}'; one of {sorted(qsio.INTERVAL_SECONDS)}")
+    try:
+        hz = [int(h) for h in args.horizons.split(",")]
+    except ValueError:
+        raise SystemExit(f"--horizons must be whole numbers of bars, e.g. 1,3,12; got '{args.horizons}'")
+    if not hz or min(hz) < 1 or args.latency < 0 or args.decay_lags < 1:
+        raise SystemExit("--horizons and --decay-lags must be >= 1 bar and --latency >= 0")
+    need = list(args.signal) + ([args.ret_col] if args.ret_col else [])
+    if args.asset_col:
+        need += [args.asset_col, args.time_col, args.price_col]
+    for col in need:
+        if col not in df.columns:
+            raise SystemExit(f"no column '{col}'; columns: {list(df.columns)[:20]}")
+    if not args.ret_col and args.price_col not in df.columns:
+        raise SystemExit(f"no price column '{args.price_col}': pass --price-col NAME, or --ret-col NAME "
+                         f"for the return over each bar; columns: {list(df.columns)[:20]}")
+    if not args.asset_col and args.time_col in df.columns:
+        df = _regular_grid(df, args.time_col, args.interval)
     results = []
     for sig in args.signal:
         if args.asset_col:
