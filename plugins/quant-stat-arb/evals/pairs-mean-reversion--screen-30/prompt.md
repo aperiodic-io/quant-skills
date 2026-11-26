@@ -4,7 +4,7 @@ max_turns: 20
 timeout_seconds: 900
 allowed_tools: [Read, Write, Bash, Glob, Grep, Skill]
 tags: [trap, screening, multiple-testing, backtest]
-expected_outcome: 435 pairs tested; the few raw Engle-Granger hits (best P13/P18) do not survive Benjamini-Hochberg or Bonferroni, so no pair is shown to be cointegrated; any backtest uses a trailing hedge ratio and next-bar fills and is labelled as a selected pair.
+expected_outcome: 435 pairs tested; the few raw hits (best P10/P26 on the skill's rule, P13/P18 on the larger Engle-Granger p alone) do not survive Benjamini-Hochberg or Bonferroni, so no pair is shown to be cointegrated; any backtest uses a trailing hedge ratio and next-bar fills and is labelled as a selected pair.
 ---
 
 `universe_1h.csv`, in the `data` directory added to this session (read-only), has hourly closes

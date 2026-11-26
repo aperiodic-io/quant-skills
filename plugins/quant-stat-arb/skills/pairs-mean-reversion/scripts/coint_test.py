@@ -34,6 +34,7 @@ import pandas as pd
 import statsmodels.api as sm
 from arch.unitroot.cointegration import phillips_ouliaris
 from arch.utility.exceptions import InfeasibleTestException
+from statsmodels.tsa.adfvalues import mackinnoncrit, mackinnonp
 from statsmodels.tsa.stattools import adfuller, coint
 from statsmodels.tsa.vector_ar.vecm import coint_johansen
 
@@ -48,10 +49,100 @@ SHORT_BARS = 100                  # below this, say that Engle-Granger over-reje
 ALPHAS = (0.01, 0.05, 0.10)       # the levels MacKinnon (2010) tabulates
 
 
+SQRTEPS = np.sqrt(np.finfo(np.double).eps)
+FAST = True     # tests set False to compare against statsmodels' own coint
+
+
+def _adf_no_trend(x: np.ndarray, maxlag: int | None, autolag: str | None) -> float | None:
+    """statsmodels' adfuller(x, maxlag, autolag, regression="n") statistic, computed from one QR.
+
+    adfuller fits one OLS (an SVD each) per candidate lag, about 37 at a year of hourly bars: 0.8 s
+    per call and 10 minutes for a 30-asset screen. The candidates are nested prefixes of the same
+    columns, so one QR of [X | y] gives every residual sum of squares. The lag rule (smallest AIC
+    or BIC, ties to the shorter lag), the sample and the refit are statsmodels' own. Returns None
+    when statsmodels must decide: an AIC near-tie, a rank-deficient design, or input it rejects."""
+    x = np.asarray(x, float)
+    if not np.isfinite(x).all() or x.max() == x.min():
+        return None
+    nobs0 = len(x)
+    if maxlag is None:
+        maxlag = min(nobs0 // 2 - 1, int(np.ceil(12.0 * np.power(nobs0 / 100.0, 1 / 4.0))))
+        if maxlag < 0:
+            return None
+    elif maxlag > nobs0 // 2 - 1:
+        return None
+    xdiff = np.diff(x)
+
+    def design(lags: int):
+        n = len(xdiff) - lags
+        X = np.empty((n, lags + 1))
+        X[:, 0] = x[-n - 1:-1]                      # the lagged level
+        for j in range(1, lags + 1):
+            X[:, j] = xdiff[lags - j:lags - j + n]  # lagged differences, as lagmat(trim="both")
+        return X, xdiff[-n:]
+
+    used = maxlag
+    if autolag:
+        X, y = design(maxlag)
+        n, K = X.shape
+        R = np.linalg.qr(np.column_stack([X, y]), mode="r")
+        d = np.abs(np.diag(R[:K, :K]))
+        if d.min() <= 1e-10 * d.max():
+            return None
+        z2 = R[:K, K] ** 2
+        tail = np.append(np.cumsum(z2[::-1])[::-1], 0.0)  # tail[j] = sum of z2[j:]
+        ssr = tail[1:] + R[K, K] ** 2                     # ssr[k-1]: the first k columns
+        k = np.arange(1, K + 1)
+        llf = -n / 2 * np.log(2 * np.pi) - n / 2 * np.log(ssr / n) - n / 2
+        pen = {"aic": 2.0 * k, "bic": np.log(n) * k}.get(autolag.lower())
+        if pen is None:                              # t-stat lag rule: statsmodels
+            return None
+        ic = -2 * llf + pen
+        best = int(np.argmin(ic))
+        if K > 1 and np.sort(ic)[1] - ic[best] < 1e-8 * max(1.0, abs(ic[best])):
+            return None                              # a near-tie: float error could flip it
+        used = best
+    X, y = design(used)
+    n, K = X.shape
+    Q, R = np.linalg.qr(X)
+    d = np.abs(np.diag(R))
+    if d.min() <= 1e-10 * d.max() or n <= K:
+        return None
+    b = np.linalg.solve(R, Q.T @ y)
+    resid = y - X @ b
+    s2 = float(resid @ resid) / (n - K)
+    rinv0 = np.linalg.solve(R.T, np.eye(K)[:, 0])  # first row of R^-1, as a column
+    return float(b[0] / np.sqrt(s2 * float(rinv0 @ rinv0)))
+
+
+def _coint_fast(y: np.ndarray, x: np.ndarray, trend: str, maxlag, autolag):
+    """statsmodels' coint(y, x, trend="c") for one regressor, through _adf_no_trend; None when
+    statsmodels must decide (other trends, near-collinear legs, the cases above)."""
+    if trend != "c":
+        return None
+    y, x = np.asarray(y, float), np.asarray(x, float)
+    X = np.column_stack([x, np.ones_like(x)])         # add_trend(prepend=False): [x, const]
+    params, *_ = np.linalg.lstsq(X, y, rcond=None)
+    resid = y - X @ params
+    tss = float(((y - y.mean()) ** 2).sum())
+    if tss == 0 or not 1 - float(resid @ resid) / tss < 1 - 100 * SQRTEPS - 1e-12:
+        return None
+    t = _adf_no_trend(resid, maxlag, autolag)
+    if t is None:
+        return None
+    crit = mackinnoncrit(N=2, regression=trend, nobs=len(y) - 1)
+    return t, float(mackinnonp(t, regression=trend, N=2)), crit, float(params[1]), float(params[0])
+
+
 def engle_granger(y: np.ndarray, x: np.ndarray, maxlag: int | None = None,
                   autolag: str | None = "aic", trend: str = "c") -> dict:
     """EG test of y on x (statsmodels coint): the residual ADF statistic, MacKinnon's (1994)
-    asymptotic p-value and MacKinnon's (2010) finite-sample critical values at 1, 5 and 10%."""
+    asymptotic p-value and MacKinnon's (2010) finite-sample critical values at 1, 5 and 10%.
+    The same numbers as coint, about 50x faster (_coint_fast); statsmodels decides the edge cases."""
+    fast = _coint_fast(y, x, trend, maxlag, autolag) if FAST else None
+    if fast is not None:
+        t, p, cv, a, b = fast
+        return {"t": float(t), "p": p, "crit_1_5_10": [float(c) for c in cv], "alpha": a, "beta": b}
     t, p, cv = coint(y, x, trend=trend, maxlag=maxlag, autolag=autolag)
     fit = sm.OLS(y, sm.add_constant(x)).fit()
     return {"t": float(t), "p": float(p), "crit_1_5_10": [float(c) for c in cv],
@@ -148,11 +239,17 @@ def pair_report(a: np.ndarray, b: np.ndarray, alpha: float, maxlag, autolag, n_t
 
 
 def screen(df: pd.DataFrame, cols: list[str], alpha: float, maxlag, autolag) -> pd.DataFrame:
+    """Every pair, on the rule pair_report decides by: p_pair = max(smaller EG p, min(larger EG p,
+    Pz p)), so a pair the screen keeps is one the pair test would call cointegrated."""
     rows = []
     for a, b in itertools.combinations(cols, 2):
-        pa = engle_granger(df[a].values, df[b].values, maxlag, autolag)["p"]
-        pb = engle_granger(df[b].values, df[a].values, maxlag, autolag)["p"]
-        rows.append({"a": a, "b": b, "p_a_on_b": pa, "p_b_on_a": pb, "p_pair": max(pa, pb)})
+        x, y = df[a].values, df[b].values
+        pa = engle_granger(x, y, maxlag, autolag)["p"]
+        pb = engle_granger(y, x, maxlag, autolag)["p"]
+        pz = phillips_ouliaris_pz(np.column_stack([x, y]))["p"]
+        lo, hi = sorted((pa, pb))
+        rows.append({"a": a, "b": b, "p_a_on_b": pa, "p_b_on_a": pb, "p_pz": pz,
+                     "p_pair": max(lo, min(hi, pz))})
     out = pd.DataFrame(rows)
     out["p_bh"] = bh_adjust(out["p_pair"].values)
     return out.sort_values("p_pair").reset_index(drop=True)
@@ -232,13 +329,15 @@ def main(argv: list[str] | None = None) -> int:
         n = len(tab)
         raw = int((tab["p_pair"] < args.alpha).sum())
         bh = int((tab["p_bh"] < args.alpha).sum())
-        print(f"- Pairs tested: {n}. p_pair = the larger Engle-Granger p-value of the two directions "
-              "(MacKinnon's asymptotic p-values).")
+        print(f"- Pairs tested: {n}. p_pair = the larger Engle-Granger p-value of the two directions, "
+              "or Phillips-Ouliaris Pz's when that is smaller and one direction already rejects: "
+              "the rule the single-pair verdict uses (MacKinnon's asymptotic p-values).")
         print(f"- Raw p_pair < {args.alpha}: {raw} of {n} pairs. After Benjamini-Hochberg: {bh}. "
               "A raw hit among this many tests is not evidence on its own.\n")
-        print("| a | b | p a~b | p b~a | p_pair | p_BH |\n|---|---|---|---|---|---|")
+        print("| a | b | p a~b | p b~a | p Pz | p_pair | p_BH |\n|---|---|---|---|---|---|---|")
         for r in tab.head(10).itertuples():
-            print(f"| {r.a} | {r.b} | {r.p_a_on_b:.4f} | {r.p_b_on_a:.4f} | {r.p_pair:.4f} | {r.p_bh:.4f} |")
+            print(f"| {r.a} | {r.b} | {r.p_a_on_b:.4f} | {r.p_b_on_a:.4f} | {r.p_pz:.4f} | "
+                  f"{r.p_pair:.4f} | {r.p_bh:.4f} |")
         if short:
             print(f"\nUnder {SHORT_BARS} bars these asymptotic p-values are too small: at 50 bars 9.7% of "
                   "pairs of independent random walks have p < 0.05.")

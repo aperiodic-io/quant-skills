@@ -58,8 +58,10 @@ The scripts are in this skill's `scripts/` folder.
    ```bash
    python3 scripts/coint_test.py --input universe.parquet --screen
    ```
-   It applies Benjamini-Hochberg across pairs. For a pair found elsewhere, pass `--n-tested N`: the
-   verdict is then Bonferroni-adjusted.
+   Each pair's p_pair follows the single-pair rule (both directions, or one direction and Pz), and
+   Benjamini-Hochberg runs across pairs. A 30-asset screen on a year of hourly bars runs in seconds:
+   the script computes statsmodels' `coint` from one QR per test, with the same numbers.
+   For a pair found elsewhere, pass `--n-tested N`: the verdict is then Bonferroni-adjusted.
    Hand the selection to `overfitting-control` before any backtest of "the best pair".
 4. **Half-life with the bias corrected, in time units, with an interval.**
    ```bash
@@ -106,8 +108,9 @@ The scripts are in this skill's `scripts/` folder.
   of 3.2 (positive in 97.5% of pairs); the trailing version gave -0.25.
 - **Half-life from OLS at face value.** With phi 0.95 (true half-life 13.5 bars) and 250 bars, the
   median OLS half-life was 10.6 bars; Kendall's correction gave 14.0.
-- **The best of many pairs.** Among 30 independent random walks (435 pairs), 8 pairs had EG
-  p < 0.05 in both directions; after Benjamini-Hochberg, 0. Always report N.
+- **The best of many pairs.** Among 30 independent random walks (435 pairs), 19 pairs had
+  p_pair < 0.05 (8 with EG p < 0.05 in both directions); after Benjamini-Hochberg, 0. Always
+  report N.
 - **Correlation is not cointegration.** Two random walks can show a correlation of levels above
   0.8 and fail EG. Never cite correlation as evidence.
 - **Prices instead of log prices**, and a half-life in bars reported as days. Say the unit.

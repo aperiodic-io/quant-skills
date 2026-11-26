@@ -207,8 +207,10 @@ def test_screen_reports_n_and_bh_kills_chance_pairs():
     df = pd.DataFrame({f"P{i}": np.cumsum(rng.normal(size=400)) for i in range(30)})
     tab = ct.screen(df, list(df.columns), 0.05, 1, None)
     raw, bh = int((tab["p_pair"] < 0.05).sum()), int((tab["p_bh"] < 0.05).sum())
-    print("30 independent walks: pairs", len(tab), "raw rejections", raw, "after BH", bh)
-    assert len(tab) == 435 and raw == 8 and bh == 0                  # SKILL.md: 8 raw, 0 after BH
+    both = int(((tab["p_a_on_b"] < 0.05) & (tab["p_b_on_a"] < 0.05)).sum())
+    print("30 independent walks: pairs", len(tab), "raw rejections", raw, "both directions", both,
+          "after BH", bh)
+    assert len(tab) == 435 and raw == 19 and both == 8 and bh == 0   # SKILL.md: 19 (8), 0 after BH
 
 
 def test_planted_pair_recovers_beta_and_half_life():
@@ -434,7 +436,11 @@ def test_eval_screen_has_raw_hits_and_none_after_bh():
           int((tab["p_bh"] < 0.05).sum()), "best", best["a"], best["b"], round(best["p_pair"], 4),
           "BH-adjusted", round(best["p_bh"], 2))
     assert len(tab) == 435 and int((tab["p_bh"] < 0.05).sum()) == 0
-    assert (best["a"], best["b"]) == ("P13", "P18") and best["p_bh"] > 0.9
+    # the grader: P10/P26 on the skill's rule, P13/P18 on the larger EG p alone; BH 0.55 or more
+    assert (best["a"], best["b"]) == ("P10", "P26") and abs(best["p_bh"] - 0.5497) < 1e-3
+    p_eg = np.maximum(tab["p_a_on_b"], tab["p_b_on_a"])
+    eg_best = tab.loc[p_eg.idxmin()]
+    assert (eg_best["a"], eg_best["b"]) == ("P13", "P18") and ct.bh_adjust(p_eg.to_numpy()).min() > 0.9
 
 
 def test_eval_spread_half_life():
@@ -445,3 +451,62 @@ def test_eval_spread_half_life():
     print("eval spread: OLS half-life", round(naive, 1), "h; corrected", round(corr, 1), "h; 90% interval",
           round(lo, 1), "to", round(hi, 1))
     assert round(naive, 1) == 10.2 and round(corr, 1) == 13.5 and lo < 10.2 < 13.5 < hi
+
+
+def _eg_cases(seed=0):
+    """Pairs of every kind the screen meets: cointegrated, independent walks, slow (phi 0.97) and
+    near-unit-root AR(2) spreads; short and long samples."""
+    rng = np.random.default_rng(seed)
+    for n in (25, 60, 400, 2000):
+        for kind in range(4):
+            x = np.cumsum(rng.normal(size=n))
+            if kind == 0:
+                y = 0.5 * x + rng.normal(size=n)
+            elif kind == 1:
+                y = np.cumsum(rng.normal(size=n))
+            else:
+                e, u = np.zeros(n), rng.normal(size=n)
+                for i in range(2, n):
+                    e[i] = 0.97 * e[i - 1] + u[i] if kind == 2 else 1.2 * e[i - 1] - 0.25 * e[i - 2] + u[i]
+                y = 2 * x + e
+            yield y, x
+
+
+@pytest.mark.parametrize("maxlag,autolag", [(None, "aic"), (None, "bic"), (3, None), (5, "aic")])
+def test_fast_engle_granger_is_statsmodels_coint(maxlag, autolag):
+    """engle_granger computes coint from one QR (about 50x faster); every case agrees with
+    statsmodels' own coint: the same lag, statistic and p-value to 1e-9, the same critical values."""
+    n_fast = 0
+    for y, x in _eg_cases():
+        fast = ct._coint_fast(y, x, "c", maxlag, autolag)
+        t, p, cv = coint(y, x, trend="c", maxlag=maxlag, autolag=autolag)
+        if fast is None:
+            continue
+        n_fast += 1
+        assert abs(fast[0] - t) < 1e-9 * max(1, abs(t)) and abs(fast[1] - p) < 1e-9
+        assert list(fast[2]) == list(cv)
+    assert n_fast == 16
+
+
+def test_fast_engle_granger_leaves_edge_cases_to_statsmodels():
+    rng = np.random.default_rng(3)
+    x = np.cumsum(rng.normal(size=300))
+    assert ct._coint_fast(2 * x + 1, x, "c", None, "aic") is None          # exactly collinear legs
+    assert ct._coint_fast(0.5 * x + rng.normal(size=300), x, "c", None, "t-stat") is None
+    assert ct._coint_fast(0.5 * x + rng.normal(size=300), x, "ct", None, "aic") is None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        eg = ct.engle_granger(2 * x + 1, x)                                  # statsmodels decides
+    assert eg["t"] == -np.inf and abs(eg["beta"] - 2) < 1e-9
+
+
+def test_screen_uses_the_pair_rule():
+    """p_pair is the single-pair rule's p: a pair one direction and Pz reject is kept."""
+    rng = np.random.default_rng(5)
+    df = pd.DataFrame({"A": np.cumsum(rng.normal(size=500))})
+    df["B"] = df["A"] + rng.normal(0, 3, 500)          # a true pair with a noisy leg
+    df["C"] = np.cumsum(rng.normal(size=500))
+    tab = ct.screen(df, ["A", "B", "C"], 0.05, None, "aic")
+    for r in tab.itertuples():
+        lo, hi = sorted((r.p_a_on_b, r.p_b_on_a))
+        assert abs(r.p_pair - max(lo, min(hi, r.p_pz))) < 1e-15
