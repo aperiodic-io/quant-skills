@@ -26,11 +26,8 @@ the exact number every time instead of a fresh derivation.
        alt="A terminal runs audit_backtest.py --demo. It loads five Aperiodic datasets for the free BTC sample, prints Verdict: invalid (3 fail, 6 warn), a twelve-row checklist, the recomputed PnL with a net total return of -87.94%, and a cost table with a break-even of -0.15 bp per side.">
 </p>
 
-<sub>The script behind <code>backtest-audit</code>, run on a naive backtest of the free BTC sample:
-long for one bar after net taker buying. The backtest reports +1,441% for May 2025, because each
-trade earns the return of the bar its signal came from. Filled at the next bar's open, the same
-trades lose 6% with no trading costs and 88% after fees, spread and funding. Real output; long rows
-are cut at the window's edge.</sub>
+<sub>The script behind <code>backtest-audit</code>, run on a naive backtest of the free BTC sample.
+Real output; long rows are cut at the window's edge.</sub>
 
 ## Install
 
@@ -51,29 +48,30 @@ agent can fetch the free sample itself (no key), or more with your own Aperiodic
 Each picture is drawn from the free sample by the skill's own code, and the scripts in
 [`docs/media`](docs/media) rebuild them.
 
+**[`backtest-audit`](plugins/quant-foundations/skills/backtest-audit/SKILL.md): a backtest that
+trades on information it did not have yet.**
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/media/backtest-equity-dark.png">
+  <img src="docs/media/backtest-equity-light.png" width="800" alt="Equity curves for May 2025 on a log scale, starting at 100 thousand dollars. The naive backtest rises to about 1.5 million, +1,441%. The same trades filled at the next bar's open, with funding, end at -6%, and with fees and the spread at -88%.">
+</picture>
+
+The strategy goes long for one bar after a bar with net taker buying. The backtest books each
+trade at the return of the bar its signal came from, and shows +1,441% in May 2025. The audit
+fills the same trades at the next bar's open and books the funding they paid: they lose 6%, and
+88% once a 5 bp fee and the spread are added.
+
 **[`order-flow-imbalance`](plugins/quant-microstructure/skills/order-flow-imbalance/SKILL.md):
 a same-bar fit read as a forecast.**
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/media/ofi-same-vs-next-dark.png">
-  <img src="docs/media/ofi-same-vs-next-light.png" width="800" alt="Two scatter plots of taker imbalance against log return, 8,927 five-minute bars of Binance BTC-USDT in May 2025. Against the same bar's return the fit is steep, R squared 0.3348. Against the next bar's return it is flat, R squared 0.0001.">
+  <img src="docs/media/ofi-same-vs-next-light.png" width="800" alt="Average five-minute return by taker imbalance, in 20 groups of bars. The same bar's return rises from about -10 to +11 basis points as imbalance goes from selling to buying, R squared 0.3348. The next bar's return stays flat near zero, R squared 0.0001.">
 </picture>
 
-Taker imbalance in a five-minute bar explains a third of that bar's return and almost none of the
-next one's. The same-bar fit is price impact. The skill reports both and calls only the second a
-forecast.
-
-**[`funding-carry`](plugins/quant-crypto-perps/skills/funding-carry/SKILL.md): the wrong bar read
-as the settled rate.**
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/media/funding-settled-bar-dark.png">
-  <img src="docs/media/funding-settled-bar-light.png" width="800" alt="The Binance BTC-USDT funding estimate in five-minute bars over 18 and 19 May 2025, with two settlements at 08:00 UTC zoomed in. The settled rate, 0.5903 bp and 0.6040 bp, is in the bar that ends at 08:00; the bar labelled 08:00 shows 0.6205 bp and 0.5815 bp.">
-</picture>
-
-Bars are labelled at their open, so the rate Binance settled at 08:00 sits in the bar that ends at
-08:00. The bar labelled 08:00 already holds the next period's estimate. Over May's 92 settlements,
-the first matches Binance's own archive within 0.01 bp 91 times; the second, 63 times.
+When takers buy more than they sell, the price rises in that same bar. In the next bar the
+effect is gone: taker imbalance explains a third of its own bar's return and almost none of the
+next one's. The skill keeps the two apart and tests only the second as a forecast.
 
 **[`performance-metrics`](plugins/quant-foundations/skills/performance-metrics/SKILL.md): 252
 trading days on a market that never closes.**
