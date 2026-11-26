@@ -201,12 +201,17 @@ def ledger(bars: pd.DataFrame, target, *, interval: str, execution: str = "next-
 
 
 def returns(led: pd.DataFrame, col: str = "net_pnl", capital: float | None = None) -> pd.Series:
-    """Per-bar returns: PnL over capital (units, fixed notional) or over equity (compound)."""
+    """Per-bar returns: PnL over capital (units, fixed notional) or over equity (compound).
+
+    Under compounding every column is divided by the NET equity before the bar, the capital that
+    sized the position. Dividing gross PnL by a gross-only equity path shrinks the late returns
+    as costs eat the account and moves the gross Sharpe (demo: -1.97 instead of -2.63).
+    Bars after the account is gone (equity <= 0) have no return (NaN)."""
     cap = capital or led.attrs.get("capital") or _peak_notional(led)
     if led.attrs.get("sizing") == "compound":
-        eq = cap + led[col].cumsum()
+        eq = cap + led["net_pnl"].cumsum()
         prev = eq.shift(1).fillna(cap)
-        return led[col] / prev
+        return led[col] / prev.where(prev > 0)
     return led[col] / cap
 
 
@@ -218,7 +223,8 @@ def _peak_notional(led: pd.DataFrame) -> float:
 
 
 def sharpe(r: pd.Series, interval: str) -> float:
-    sd = float(r.std(ddof=1))
+    r = r.dropna()
+    sd = float(r.std(ddof=1)) if len(r) > 1 else float("nan")
     return float(r.mean() / sd * math.sqrt(qsio.periods_per_year(interval))) if sd > 0 else float("nan")
 
 
@@ -232,6 +238,8 @@ def summarize(led: pd.DataFrame, capital: float | None = None) -> dict:
     peak = np.maximum.accumulate(np.concatenate([[cap], eq.to_numpy(float)]))[1:]  # from the start
     dd = float((eq.to_numpy(float) / peak - 1).min()) if len(eq) else 0.0
     turnover = tot["traded_notional"]
+    # exact for units and fixed notional; under compounding only a first estimate, and from a
+    # ledger with costs it is not one at all: main() and the audit take c* from cost_sensitivity
     be = (tot["gross_pnl"] + tot["funding"]) / turnover * 1e4 if turnover > 0 else float("nan")
     be_gross = tot["gross_pnl"] / turnover * 1e4 if turnover > 0 else float("nan")
     return dict(
@@ -313,12 +321,14 @@ def _one_symbol(df: pd.DataFrame, args, what: str) -> pd.DataFrame:
     return df[df[col] == args.symbol].reset_index(drop=True)
 
 
-def traded_symbols(args) -> list[str]:
-    """Symbols the backtest ever holds (for the survivorship check), from the raw positions file."""
+def traded_symbols(args, held: bool = True) -> list[str]:
+    """Symbols the backtest ever holds (for the survivorship check), from the raw positions file.
+    held=False: every symbol the file has a row for, held or not (the universe it considered)."""
     if args.positions:
         pf = _read_any(args.positions)
         if args.symbol_col in pf.columns:
-            return sorted(pf.loc[pf[args.pos_col].fillna(0) != 0, args.symbol_col].astype(str).unique())
+            rows = pf[args.pos_col].fillna(0) != 0 if held else slice(None)
+            return sorted(pf.loc[rows, args.symbol_col].astype(str).unique())
     return [args.symbol] if args.symbol else []
 
 
@@ -364,6 +374,11 @@ def load_inputs(args) -> tuple[pd.DataFrame, np.ndarray, pd.DataFrame | None, np
         if unmatched:
             print(f"note: {unmatched} of {len(pos)} rows of {args.positions} match no bar and are "
                   "ignored; bars without a target are flat", file=sys.stderr)
+        no_row = int((~bars["time"].isin(pos["time"])).sum())
+        if no_row:  # a file of changes only would otherwise be read as flat between them
+            print(f"note: {no_row} of {len(bars)} bars have no row in {args.positions} and are flat; "
+                  "if the file lists only the bars where the target changes, forward-fill it onto "
+                  "every bar first", file=sys.stderr)
         bars = bars.drop(columns=[args.pos_col], errors="ignore").merge(
             pos[["time", args.pos_col]], on="time", how="left")
     if args.pos_col not in bars.columns:
@@ -425,7 +440,9 @@ def markdown(s: dict, prov: str) -> str:
         f"- Sharpe gross {fmt(s['sharpe_gross'])}, net {fmt(s['sharpe_net'])} "
         f"(annualised with {s['periods_per_year']:,.0f} bars a year, 365-day year)",
         f"- Break-even cost: {fmt(s['breakeven_cost_bps_per_side'])} bp per side of traded notional "
-        f"(gross PnL plus funding over turnover); {fmt(2 * s['breakeven_cost_bps_per_side'])} bp a round trip",
+        + ("(where the compounded total return is zero)" if s["sizing"] == "compound" else
+           "(gross PnL plus funding over turnover)")
+        + f"; {fmt(2 * s['breakeven_cost_bps_per_side'])} bp a round trip",
         f"- Capital {fmt(s['capital'])}" + (" (assumed: peak notional; pass --capital)" if s["capital_assumed"] else ""),
     ]
     return "\n".join(lines)
@@ -442,6 +459,14 @@ def main(argv=None) -> int:
     led = ledger_from_args(args, bars, target, funding, hs)
     s = summarize(led, args.capital)
     s["inverse"] = args.inverse
+    if args.sizing == "compound":  # sizes follow the equity: c* needs the ledger re-run at each cost
+        import cost_sensitivity as cs
+        _, info = cs.cost_curve(bars, target, interval=args.interval, costs_bps=[],
+                                sizing=args.sizing, capital=args.capital, funding=funding,
+                                execution=s["execution"], inverse=args.inverse,
+                                contract_value=args.contract_value)
+        for k in ("breakeven_cost_bps_per_side", "breakeven_cost_bps_per_side_before_funding"):
+            s[k] = info[k]
     print(markdown(s, prov))
     if args.json:
         Path(args.json).write_text(json.dumps(s, indent=2, default=str))

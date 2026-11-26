@@ -35,7 +35,7 @@ be reconciled.
 | bars (`--input`) | `time`, `open`, `high`, `low`, `close` | `time` = bar open, UTC (left-labelled; ISO text or epoch s/ms/us/ns); optional `volume_notional` or `volume` (capacity), a spread column in bp (`--spread-col`) |
 | targets (`--positions` or a column of `--input`) | `time`, the target (`--pos-col`) | units or contracts (`--sizing units`), or a weight of capital (`fixed-notional`, `compound`) |
 | backtest output (`--results`) | `time`, `pnl` | optional `gross`, `fee` (a positive cost), `funding` (signed: + received) |
-| settled funding (`--funding`) | `settle_ts`, `rate` | optional `mark`; or `--funding-bars` with running estimates (settled = the bar that ENDS at the settlement) |
+| settled funding (`--funding`) | `settle_ts`, `rate` | optional `mark`; or `--funding-bars` with running estimates (the last estimate, in the bar that ENDS at the settlement, is close to but not always equal to the settled rate) |
 | universe (`--universe`) | `symbol`, `listed`, `delisted` | for survivorship |
 
 Use your own data: pass `--input bars.parquet --positions targets.csv --results backtest.csv`
@@ -80,11 +80,16 @@ BTC-USDT perp, Binance, 5m, May 2025 (`ohlcv`, `flow`, `l1_liquidity`, `funding`
 6. **Read the cost curve.** `cost_sensitivity.py` (also inside the audit report) gives net PnL and
    Sharpe at each all-in cost per side and the break-even:
    c* = (gross PnL + funding) / traded notional, in bp per side; a round trip costs 2 c*.
-   Compare c* with the user's real fee tier plus half spread plus slippage. A negative c* means the
-   strategy loses before costs.
+   Under compound sizing that formula is only a first estimate (sizes shrink as costs eat the
+   equity); the script re-runs the ledger and reports the cost at which the compounded return is
+   zero. Compare c* with the user's real fee tier plus half spread plus slippage. A negative c*
+   means the strategy loses before costs.
 7. **Liquidation needs the bar's extremes.** `liquidation_check.py --capital C --mmr m` tests
    each bar's low (longs) or high (shorts) against the liquidation price. Its default mmr of 0
-   finds only wipe-outs; pass the venue's rate for the size traded.
+   finds only wipe-outs; pass the venue's rate for the size traded. Venues trigger on the mark
+   price, which wicks less than trades: pass the mark's bar high and low with
+   `--mark-high-col/--mark-low-col` when you have them; on traded extremes the check is
+   conservative and says so.
 8. **Writing a backtest from scratch?** Use `recompute_pnl.py` as the engine rather than
    `pos * ret`: it fills at the next bar's open by default (`--same-bar` fills at the signal
    bar's close, only when the user asks for zero latency), charges costs on traded notional and
@@ -94,7 +99,7 @@ BTC-USDT perp, Binance, 5m, May 2025 (`ohlcv`, `flow`, `l1_liquidity`, `funding`
 
 - **Same-bar execution is the commonest fake edge.** `signal = f(bar t); pnl = signal * ret[t]`
   lets the position earn the move that produced its signal. Demo, "long for a bar after a bar
-  with positive taker volume delta", BTC 5m May 2025: gross Sharpe 128.3 same-bar, -1.97 with
+  with positive taker volume delta", BTC 5m May 2025: gross Sharpe 131.2 same-bar, -2.63 with
   next-bar fills. Check 1 recognises it by matching the backtest's PnL against each timing.
 - **Fees go on traded notional at every fill, both directions.** In the demo, 4098 fills at 5 bp
   plus half the quoted spread turn a zero-cost total return of -6.12% (Sharpe -2.72) into
@@ -103,14 +108,18 @@ BTC-USDT perp, Binance, 5m, May 2025 (`ohlcv`, `flow`, `l1_liquidity`, `funding`
 - **Funding: positive rate means longs pay shorts.** Payment = quantity x mark price x rate, at
   each settlement, for the position held in the bar that ENDS at the settlement. On left-labelled
   bars that bar is stamped one interval before the settlement, and a fill at its close happens AT
-  the settlement: a position opened there misses it, one closed there collects it. A short receives
-  when the rate is positive; `-abs(position) * rate` charges it instead (check 5 flags this).
+  the settlement: a position opened there misses it, one closed there collects it. Funding booked
+  for a position that was not held through the settlement is money never paid (check 5 fails it);
+  the right amount booked on the bar stamped at the settlement is only a bar late (check 5 passes
+  it). A short receives when the rate is positive; `-abs(position) * rate` charges it instead
+  (check 5 flags this).
   Intervals differ by venue and change over time: use the venue's settled history, not a
   constant. Identity the tests hold to 1e-9 on real data: a constant 1x long on BTC in May 2025
   returned the price return 10.9931% minus funding paid 0.4823% of capital at 92 settlements.
-- **The close is not the worst price of the bar.** A 10x long whose bar wicks to 88.00 and closes at
-  100.00 is liquidated at 90.46 (mmr 0.005); a close-only check never sees it, and every bar after
-  it is fiction.
+- **The close is not the worst price of the bar.** A 10x long from 100.00 whose bar wicks to 88.00
+  and closes at 100.00 is liquidated at 90.46 (mmr 0.005, after a 1 bp entry fee); a close-only
+  check never sees it, and every bar after it is fiction. Venues liquidate on the mark price: a
+  wick in trades that the mark did not follow liquidates no one.
 - **A gross Sharpe on 5m bars means little without the break-even.** The demo's break-even is
   -0.15 bp per side: no fee level makes it pay. Lead with that number.
 - **Fixed notional vs compounding.** Fixed notional is right for the cost curve and for reading
@@ -122,8 +131,8 @@ BTC-USDT perp, Binance, 5m, May 2025 (`ohlcv`, `flow`, `l1_liquidity`, `funding`
   convexity and in currency.
 - **Survivorship needs the universe as it was.** Symbols that were listed at the start and
   delisted before the end must be eligible; a backtest over today's listings fails check 3.
-- **A Sharpe annualised with 252 on 24/7 bars** is caught by check 9 when `--user-sharpe` is
-  given (it infers the periods per year the number implies).
+- **A Sharpe annualised with 252 on 24/7 bars**, or with 252 x 288 on 5m bars, is caught by
+  check 9 when `--user-sharpe` is given (it infers the periods per year the number implies).
 
 ## How to report
 

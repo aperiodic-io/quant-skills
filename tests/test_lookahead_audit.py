@@ -292,3 +292,114 @@ def test_a_label_keyed_by_an_f_string_is_a_label_not_a_leak():
     assert [f["severity"] for f in found] == ["label"]
     found = sc.scan_code('df[f"feat_{h}"] = lp.shift(-h)\n', "x.py")
     assert [f["severity"] for f in found] == ["leak"]
+
+
+# ---------------------------------------------------------------- regressions (review 2)
+
+def _panel(n_times=400, assets="ABCD", seed=1):
+    times = pd.date_range("2025-01-01", periods=n_times, freq="1h", tz="UTC")
+    rng = np.random.default_rng(seed)
+    return pd.DataFrame({"time": np.repeat(times, len(assets)), "asset": np.tile(list(assets), n_times),
+                         "x": rng.normal(size=n_times * len(assets))})
+
+
+PANEL_FEATURES = textwrap.dedent('''
+    import pandas as pd
+
+    def make(df):
+        g = df.groupby("asset")["x"]
+        return pd.DataFrame({
+            "xs_rank": df.groupby("time")["x"].rank(pct=True),
+            "xs_demean": df["x"] - df.groupby("time")["x"].transform("mean"),
+            "lag_x": g.shift(1),
+            "roll_24": g.transform(lambda s: s.rolling(24).mean()),
+            "z_full_asset": (df["x"] - g.transform("mean")) / g.transform("std"),
+            "next_x": g.shift(-1),
+        }, index=df.index)
+''')
+
+
+def test_panel_cross_sections_are_not_leaks(tmp_path):
+    """A cut inside a timestamp changed every cross-sectional rank and demeaning of that time:
+    both were reported as LEAK. Cuts now fall between timestamps; per-asset leaks still fail."""
+    f = tmp_path / "pf.py"
+    f.write_text(PANEL_FEATURES)
+    res = tt.truncation_test(tt.load_function(f"{f}:make"), _panel())
+    leaks = sorted(c for c, r in res["columns"].items() if r["leaks"])
+    print("\npanel, 400 times x 4 assets: leaks", leaks)
+    assert leaks == ["next_x", "z_full_asset"]
+    # the CLI reads the panel with --key, and says so when it is missing
+    _panel().sample(frac=1.0, random_state=0).sort_values(["asset", "time"]).to_csv(tmp_path / "p.csv", index=False)
+    assert tt.main(["--input", str(tmp_path / "p.csv"), "--feature", f"{f}:make", "--key", "asset"]) == 1
+    with pytest.raises(SystemExit, match="--key asset"):
+        tt.main(["--input", str(tmp_path / "p.csv"), "--feature", f"{f}:make"])
+
+
+def test_non_numeric_features_are_compared_not_dropped(tmp_path):
+    """Category and string columns were dropped before the comparison: a pd.qcut label leaked
+    and the report said 'no look-ahead found'."""
+    f = tmp_path / "cat.py"
+    f.write_text("import numpy as np, pandas as pd\n"
+                 "def make(df):\n"
+                 "    x = df['flow']\n"
+                 "    return pd.DataFrame({'bucket': pd.qcut(x, 5),\n"
+                 "                         'side': np.where(x > x.median(), 'long', 'short'),\n"
+                 "                         'side_trailing': np.where(x > x.rolling(50).median(), 'long', 'short'),\n"
+                 "                         'bucket_fixed': pd.cut(x, [-np.inf, -1, 1, np.inf])}, index=df.index)\n")
+    res = tt.truncation_test(tt.load_function(f"{f}:make"), bars(1000))
+    leaks = sorted(c for c, r in res["columns"].items() if r["leaks"])
+    assert leaks == ["bucket", "side"], leaks
+    assert res["columns"]["bucket"]["max_abs_diff"] is None and "not numeric" in tt.report(res)
+
+
+def test_polars_feature_functions(tmp_path):
+    f = tmp_path / "plf.py"
+    f.write_text("import polars as pl\n"
+                 "def make(df):\n"
+                 "    return df.select((pl.col('flow') - pl.col('flow').rolling_mean(24)).alias('trail'),\n"
+                 "                     ((pl.col('flow') - pl.col('flow').mean()) / pl.col('flow').std()).alias('z_full'),\n"
+                 "                     pl.col('close').shift(-1).alias('next_close'))\n")
+    res = tt.truncation_test(tt.load_function(f"{f}:make"), bars(800), polars=True)
+    assert {c: r["leaks"] for c, r in res["columns"].items()} == {"trail": False, "z_full": True, "next_close": True}
+
+
+REALISTIC_CLEAN = textwrap.dedent('''
+    df["ret"] = df["close"].pct_change()
+    df["position"] = df["signal"].shift(1)
+    df["pnl"] = df["position"] * df["ret"]
+    pos = sig.shift(1)
+    pnl = pos * ret
+    df = df.with_columns(pl.col("signal").shift(1).alias("position"))
+    df = df.with_columns((pl.col("position") * pl.col("ret")).alias("pnl"))
+    strat = df["pos"].shift(1) * df["close"].pct_change()
+    out = df.with_columns(pl.col("x").rank().over("time").alias("xs_rank"))
+    out = df.with_columns(((pl.col("x") - pl.col("x").rolling_mean(100)) / pl.col("x").rolling_std(100)).alias("z"))
+    xs = w.sub(w.mean(axis=1), axis=0)
+    scaler.fit(X_train)
+''').strip().splitlines()
+
+REALISTIC_LEAKY = textwrap.dedent('''
+    df["pnl"] = df["signal"] * df["close"].pct_change()
+    df["pnl2"] = df["pos"].mul(df["ret"])
+    out = df.with_columns(pl.col("x").shift(n=-1).alias("f"))
+    out = df.with_columns(((pl.col("x") - pl.col("x").mean()) / pl.col("x").std()).alias("z"))
+    out = df.with_columns(pl.col("x").fill_null(strategy="backward"))
+    out = df.with_columns(pl.col("x").backward_fill())
+    j = bars.join_asof(oi, on="known_at", strategy="forward")
+    h = df.group_by_dynamic("time", every="1h", label="right").agg(pl.col("x").last())
+    X = scaler.fit_transform(X)
+    trend, cycle = sm.tsa.filters.hpfilter(df["close"], lamb=1600)
+    df["smooth"] = lowess(df["x"], df.index, frac=0.1)[:, 1]
+''').strip().splitlines()
+
+
+def test_scan_realistic_pandas_and_polars():
+    """The correct lagged-position pattern was a 'leak'; polars variants, pct_change() returns,
+    .mul(), scaler instances and two-sided macro filters were missed."""
+    fp = [f for f in sc.scan_code("\n".join(REALISTIC_CLEAN), "ok.py") if f["severity"] in ("leak", "check")]
+    hits = {f["line"] for f in sc.scan_code("\n".join(REALISTIC_LEAKY), "bad.py") if f["severity"] in ("leak", "check")}
+    missed = [REALISTIC_LEAKY[i - 1] for i in range(1, len(REALISTIC_LEAKY) + 1) if i not in hits]
+    print(f"\nrealistic code: {len(REALISTIC_LEAKY) - len(missed)} of {len(REALISTIC_LEAKY)} leaks found, "
+          f"{len(fp)} findings on {len(REALISTIC_CLEAN)} clean lines")
+    assert not fp, fp
+    assert not missed, missed
