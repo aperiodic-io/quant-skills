@@ -189,8 +189,8 @@ def main(argv: list[str] | None = None) -> int:
               "against ADF critical values (-2.87 at 5%), which ignore that the hedge ratio was "
               "estimated.")
         print(f"- Correlation of the {lvl}: {r['corr_of_levels']:.3f} (not evidence of cointegration).")
-        print(f"- Hedge ratio above is full-sample: descriptive only. Trade with a trailing estimate "
-              f"(spread_backtest.py).")
+        print("- Hedge ratio above is full-sample: descriptive only. Trade with a trailing estimate "
+              "(spread_backtest.py).")
         out.update(r)
     else:
         j = johansen(px.values)

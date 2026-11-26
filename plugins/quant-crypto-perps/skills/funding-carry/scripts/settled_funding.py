@@ -279,7 +279,7 @@ def main(argv: list[str] | None = None) -> int:
              f"whose whole interval had no update (value carried, unconfirmed): {summ['no_update']}"
              if updates_col else "; no update-count column, so zeros cannot be told from gaps"))
     if val:
-        print(f"\n### Validation against the venue's settled history\n")
+        print("\n### Validation against the venue's settled history\n")
         print(f"- Within {val['tol']:g}: {val['within_tol']} of {val['compared']} "
               f"({val['share_within_tol']:.0%}); max abs error {val['max_abs_err']:.2e}.")
         if val["labelled_bar_share_within_tol"] is not None:

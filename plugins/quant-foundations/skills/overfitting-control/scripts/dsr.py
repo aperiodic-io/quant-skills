@@ -180,7 +180,7 @@ def markdown(res: dict, header: str) -> str:
          f"- V[SR]: {res['sr_var_note']}",
          f"- DSR = {res['dsr']:.4f}; undeflated PSR(SR > 0) = {res['psr_vs_0_undeflated']:.4f} "
          "(what a single-test view would say)",
-         f"- MinTRL to beat SR0 at 95%: " + ("never (best Sharpe is below SR0)" if res["min_trl_obs_vs_sr0"] == float("inf")
+         "- MinTRL to beat SR0 at 95%: " + ("never (best Sharpe is below SR0)" if res["min_trl_obs_vs_sr0"] == float("inf")
                                             else f"{res['min_trl_obs_vs_sr0']:,.0f} observations"
                                             + (f" ({res['min_trl_years_vs_sr0']:.1f} years)" if res["min_trl_years_vs_sr0"] else "")),
          "- DSR if N had been: " + ", ".join(f"{k}: {v:.3f}" for k, v in res["dsr_by_n"].items())]

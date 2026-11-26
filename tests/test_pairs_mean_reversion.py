@@ -14,7 +14,6 @@ import numpy as np
 import pandas as pd
 import pytest
 from statsmodels.tsa.stattools import adfuller, coint
-from statsmodels.tsa.vector_ar.vecm import coint_johansen
 
 import coint_test as ct
 import half_life as hl
