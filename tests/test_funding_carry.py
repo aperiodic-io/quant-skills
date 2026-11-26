@@ -262,7 +262,7 @@ def test_ledger_refuses_running_estimate_bars(tmp_path):
     bars = _estimate_bars()[["time", "funding_rate"]]        # no update column: 5 minutes apart
     f = tmp_path / "bars.csv"
     bars.to_csv(f, index=False)
-    with pytest.raises(SystemExit, match="running estimates"):
+    with pytest.raises(SystemExit, match="running-estimate bar schema"):   # time + funding_rate
         carry.load_settlements(str(f), "binance")
 
 
@@ -332,3 +332,135 @@ def test_cli_inputs_that_cannot_give_a_number_fail_with_what_to_pass(tmp_path):
                     "--spot-financing-apr", "0.05"])
     with pytest.raises(SystemExit, match="positive"):
         carry.quote(["x=0.01%@0"])
+
+
+# ------------------------------------------------------ regressions (review 2, 2026-11-26)
+
+def test_hourly_estimate_bars_without_their_update_column_are_refused(tmp_path):
+    """The NVDA eval's hourly estimate bars, minus the update column, passed as 744 hourly
+    settlements: the long 'paid' 27.3% a year instead of 3.1%, and the report called the
+    nearly right x3x365 figure "not the answer". 30-minute bars passed the old 30-minute floor
+    and read every interval as 0 hours."""
+    d = EVALS / "funding-carry--nvda-zeros" / "data"
+    bars = pd.read_csv(d / "nvda_funding_1h_2026-07.csv")[["time", "funding_rate"]]
+    f = tmp_path / "bars.csv"
+    bars.to_csv(f, index=False)
+    with pytest.raises(SystemExit, match="running-estimate bar schema"):
+        carry.load_settlements(str(f), "binance")
+    wrong = -bars["funding_rate"].sum() * 8760 / 744
+    _, right = carry.ledger(carry.load_settlements(str(d / "NVDAUSDT-fundingRate-2026-07.csv"),
+                                                   "binance")[0], "long", notional=1.0)
+    print(f"NVDA hourly bars read as settlements: long {wrong:.1%} a year; settled: "
+          f"{right['apr_simple']:.1%}")
+    assert round(wrong, 3) == -0.273 and round(right["apr_simple"], 3) == -0.031
+    b = pd.DataFrame({"ts": pd.date_range("2025-05-20", periods=48, freq="30min", tz="UTC"),
+                      "rate": 1e-4})
+    b.to_csv(f, index=False)
+    with pytest.raises(SystemExit, match="30 minutes apart"):
+        carry.load_settlements(str(f), "binance")
+    ev = pd.DataFrame({"ts_event": pd.date_range("2025-05-20 08:00", periods=3, freq="8h", tz="UTC"),
+                       "funding_rate": 1e-4, "next_funding_ts": pd.Timestamp("2025-05-21", tz="UTC")})
+    ev.to_csv(f, index=False)
+    with pytest.raises(SystemExit, match="running-estimate updates"):
+        carry.load_settlements(str(f), "binance")
+
+
+def test_one_missing_settlement_on_a_4h_contract_is_flagged(tmp_path):
+    """Dropping one TRUMPUSDT settlement left a 4h, 8h, 4h pattern that the inferred interval read
+    as one 8h settlement, with no warning; the carry silently lost that payment."""
+    src = EVALS / "funding-carry--short-4h-carry" / "data" / "TRUMPUSDT_funding_2026-03.csv"
+    df, notes = carry.load_settlements(str(src), "binance")
+    assert not any("possibly missing" in n for n in notes)
+    f = tmp_path / "api.csv"
+    pd.read_csv(src).drop(index=60).to_csv(f, index=False)
+    df, notes = carry.load_settlements(str(f), "binance")
+    sus = carry.suspect_missing(df["settle_ts"])
+    gaps = df["settle_ts"].diff().dt.total_seconds().div(3600)
+    i = int(df.index[df["settle_ts"] == sus[0]][0])
+    print("TRUMPUSDT minus one settlement: gaps around it (h)", gaps.iloc[i - 1:i + 2].tolist(),
+          "| flagged:", [str(x) for x in sus])
+    assert gaps.iloc[i - 1:i + 2].tolist() == [4.0, 8.0, 4.0] and len(sus) == 1
+    assert any("possibly missing" in n for n in notes)
+    for venue_file in ("BTCUSDT-like 8h", "1h then 4h"):                # no false alarms
+        h = [8] * 20 if venue_file.startswith("BTC") else [8, 8, 1, 1, 1, 4, 4, 4, 1, 1]
+        t = pd.Timestamp("2026-01-01", tz="UTC") + pd.to_timedelta(np.cumsum(h), unit="h")
+        assert carry.suspect_missing(pd.Series(t)) == []
+
+
+def test_basis_trade_counts_only_the_holding_period(tmp_path, capsys):
+    """basis-trade summed every settlement in --funding-input, so a month's file charged a 10-day
+    trade a month of funding. --start/--end set the window; the return on the spot leg is shown."""
+    f = tmp_path / "settled.csv"
+    pd.DataFrame({"settle_ts": pd.date_range("2025-05-01", "2025-05-31 16:00", freq="8h", tz="UTC"),
+                  "rate": 1e-4, "interval_h": 8.0}).to_csv(f, index=False)
+    out = tmp_path / "bt.json"
+    base = ["basis-trade", "--qty", "1", "--spot-entry", "100000", "--perp-entry", "100050",
+            "--spot-exit", "101000", "--perp-exit", "101010", "--funding-input", str(f),
+            "--fee-bps", "5", "--spot-financing-apr", "0.05"]
+    assert carry.main(base + ["--json", str(out)]) == 0
+    assert "every settlement" in capsys.readouterr().out
+    whole = json.loads(out.read_text())
+    assert carry.main(base + ["--start", "2025-05-10", "--end", "2025-05-20", "--json", str(out)]) == 0
+    text = capsys.readouterr().out
+    r = json.loads(out.read_text())
+    print(f"month file, no window: funding {whole['funding']:.2f}; 2025-05-10 to 2025-05-20: "
+          f"funding {r['funding']:.2f} over {r['days']:g} days, total {r['total']:.2f}, "
+          f"{r['return_on_spot_notional']:.4%} on the spot leg, {r['apr_simple_on_spot_notional']:.2%} a year")
+    assert r["days"] == 10 and r["funding"] == pytest.approx(30 * 1e-4 * 100050)
+    assert whole["funding"] == pytest.approx(93 * 1e-4 * 100050)
+    assert r["total"] == pytest.approx(300.15 + 40 - 201.03 - 0.05 * 100000 * 10 / 365)
+    assert r["apr_simple_on_spot_notional"] == pytest.approx(r["total"] / 100000 * 36.5)
+    assert "a year simple" in text
+
+
+def test_special_rate_rows_are_reported_and_carry_shown_without_them(tmp_path, capsys):
+    t = pd.date_range("2026-07-01 08:00", periods=9, freq="8h", tz="UTC")
+    f = tmp_path / "api.csv"
+    pd.DataFrame({"fundingTime": t.asi8 // 10**6, "fundingRate": [1e-4] * 8 + [-0.002],
+                  "markPrice": 200.0, "rateType": ["Regular"] * 8 + ["Special"]}).to_csv(f, index=False)
+    df, _ = carry.load_settlements(str(f), "binance")
+    _, r = carry.ledger(df, "long", notional=1.0)
+    assert r["special_rate_rows"] == 1
+    assert r["side_return_ex_special"] == pytest.approx(-8e-4)
+    assert r["side_return_on_notional"] == pytest.approx(-8e-4 + 0.002)
+    assert carry.main(["ledger", "--input", str(f), "--side", "long", "--notional", "1"]) == 0
+    assert "Without them the long earned -0.0800%" in capsys.readouterr().out
+
+
+def test_no_update_counts_are_the_direct_count():
+    """rebuild() counts updates per settlement with cumulative sums (0.02 s on a year of 5m bars
+    at hourly settlements, against 3 s for a mask per settlement); it must equal a direct count,
+    across gaps, NaN update values and mixed intervals."""
+    rng = np.random.default_rng(3)
+    for trial in range(12):
+        bars = pd.DataFrame({"time": pd.date_range("2025-01-01", periods=1500, freq="5min", tz="UTC")})
+        bars = bars[rng.random(len(bars)) > 0.2].reset_index(drop=True)
+        bars["funding_rate"] = 1e-4
+        u = (rng.random(len(bars)) > rng.uniform(0, 0.95)).astype(float)
+        u[rng.random(len(bars)) < 0.05] = np.nan
+        bars["upd"] = u
+        sched = sf.fixed_schedule(bars.time.iloc[0] - pd.Timedelta("8h"),
+                                  bars.time.iloc[-1] + pd.Timedelta("16h"), 1, inclusive="both")
+        sched["interval_h"] = rng.choice([1.0, 4.0, 8.0], len(sched))
+        m = sf.rebuild(bars, sched, pd.Timedelta("5min"), updates_col="upd")
+        end = bars["time"] + pd.Timedelta("5min")
+        direct = []
+        for t, ih in zip(sched["settle_ts"], sched["interval_h"]):
+            w = (end > t - pd.Timedelta(hours=ih)) & (end <= t)
+            direct.append(int((bars.loc[w, "upd"].fillna(0) > 0).sum()) if w.any() else -1)
+        assert m["bars_with_update"].tolist() == direct, trial
+
+
+def test_bar_interval_flag_must_match_the_bars(tmp_path):
+    """--bar-interval 1h on 5m bars moved every settlement onto the bar an hour earlier."""
+    src = EVALS / "funding-carry--aperiodic-estimate-bars" / "data" / "btc_funding_5m_2025-05-20_31.csv"
+    with pytest.raises(SystemExit, match="bars are 0 days 00:05:00 apart"):
+        sf.main(["--input", str(src), "--bar-interval", "1h", "--out", str(tmp_path / "s.csv")])
+
+
+def test_hyperliquid_baseline_simple_and_compounded():
+    """references/venues.md: Hyperliquid's docs call 0.00125% an hour '11.6% APR' (compounded);
+    simple, as this skill annualises, it is 10.95%."""
+    h = 0.0000125
+    print(f"Hyperliquid interest-only hour {h}: simple {h * 8760:.2%}, compounded {(1 + h) ** 8760 - 1:.2%}")
+    assert round(h * 8760, 4) == 0.1095 and round((1 + h) ** 8760 - 1, 3) == 0.116

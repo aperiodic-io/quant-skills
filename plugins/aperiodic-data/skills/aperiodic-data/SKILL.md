@@ -48,9 +48,12 @@ this skill's `to_canonical.py` maps Aperiodic files you already have into those 
 3. **Fetch, by whichever route is connected** (always pass the clock: `exchange` = venue time,
    `true` = Aperiodic's receipt time):
    - **MCP** (this plugin's `.mcp.json` connects `https://aperiodic.io/mcp`): `list_datasets`,
-     `describe_dataset`, `find_symbols`, then `get_data`, which returns signed Parquet URLs, never
-     rows. Load them in code (Polars or pandas); use `summarize` only when there is no code.
-   - **Python** (`pip install "aperiodic[pandas]"`), through the script:
+     `describe_dataset`, `find_symbols`, then `get_data`, which returns signed Parquet URLs (valid
+     one hour), never rows. Load them in code (Polars or pandas); use `summarize` only when there
+     is no code. `search` and `fetch` read the catalog as documents. `live_feed` only describes how
+     your own code connects to the real-time metrics WebSocket, which needs an API key.
+   - **Python** (`pip install "aperiodic[pandas]"`), through the script (metrics only; it refuses
+     raw tables and unknown dataset ids with the list of valid ones):
      ```bash
      python3 scripts/fetch.py funding --sample btc-5m --out btc_funding_5m.parquet
      python3 scripts/fetch.py ohlcv --exchange binance-futures --symbol perpetual-ETH-USDT:USDT \

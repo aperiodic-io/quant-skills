@@ -199,6 +199,50 @@ def test_catalog_reference_lists_datasets_and_okx_contracts():
     assert "contracts on OKX" in text
 
 
+
+def test_fetch_refuses_raw_tables_and_unknown_dataset_ids(monkeypatch, tmp_path):
+    """`fetch.py trades` (or raw:trades, or a typo) reached the SDK and died with a 404 traceback."""
+    monkeypatch.setattr(qsio, "fetch_aperiodic", lambda *a, **k: pytest.fail("must not fetch"))
+    out = str(tmp_path / "x.parquet")
+    for ds in ("trades", "raw:trades", "funding_rate"):
+        with pytest.raises(SystemExit, match="raw table"):
+            fetch.main([ds, "--sample", "btc-5m", "--out", out])
+    with pytest.raises(SystemExit, match="unknown metrics dataset 'fundng'"):
+        fetch.main(["fundng", "--sample", "btc-5m", "--out", out])
+    catalog = (SKILL / "references" / "catalog.md").read_text()
+    for ds in fetch.METRICS - {"vwap", "twap"}:                    # the SDK's helpers read vtwap
+        assert f"| `{ds}` |" in catalog, ds
+
+
+class _NotFound(Exception):
+    status_code = 404
+
+
+def test_fetch_turns_a_404_into_a_message(monkeypatch, tmp_path):
+    def boom(*a, **k):
+        raise _NotFound("404: Not Found")
+    monkeypatch.setattr(qsio, "fetch_aperiodic", boom)
+    with pytest.raises(SystemExit, match="HTTP 404"):
+        fetch.main(["ohlcv", "--exchange", "binance-futures", "--symbol", "perpetual-NOPE-USDT:USDT",
+                    "--interval", "1h", "--start", "2026-07-01", "--end", "2026-07-02",
+                    "--out", str(tmp_path / "x.parquet")])
+
+
+MCP_TOOLS = ROOT / "plugins" / "aperiodic-data" / "evals" / "aperiodic-data--outside-free-slice" / \
+    "mocks" / "aperiodic" / "_tools.json"
+
+
+def test_skill_names_the_mcp_servers_tools_as_the_server_describes_them():
+    """Every MCP tool SKILL.md names exists in the server's listing (saved 2026-11-25), and the
+    listing says what SKILL.md says of it: URLs valid one hour, live_feed needs an API key."""
+    tools = {t["name"]: t["description"] for t in json.loads(MCP_TOOLS.read_text())["tools"]}
+    text = " ".join((SKILL / "SKILL.md").read_text().split())
+    named = {n for n in tools if f"`{n}`" in text}
+    print(f"\nSKILL.md names {sorted(named)} of the server's {sorted(tools)}")
+    assert named == set(tools)
+    assert "valid one hour" in tools["get_data"] and "valid one hour" in text
+    assert "API key" in tools["live_feed"]
+
 # ---------------------------------------------------------------- network: known answers
 
 def _get(url: str, cache: Path) -> bytes:
@@ -354,3 +398,18 @@ def test_eval_okx_contracts_answer(tmp_path, monkeypatch):
     ob = tc.map_raw(o, kind="trades", venue="okx-perps", symbol="perpetual-BTC-USDT:USDT")
     print(f"\nBinance {b.amount.sum():.3f} BTC; OKX {o.amount.sum():,.0f} contracts = {ob['size'].sum():.2f} BTC")
     assert b.amount.sum() == pytest.approx(397.179) and ob["size"].sum() == pytest.approx(447.34)
+
+
+@pytest.mark.network
+def test_live_server_lists_the_tools_skill_md_names(net):
+    req = urllib.request.Request(
+        "https://aperiodic.io/mcp", method="POST",
+        data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}).encode(),
+        headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                 "Mcp-Protocol-Version": "2025-06-18", "User-Agent": "quant-skills-tests"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        live = {t["name"]: t["description"] for t in json.loads(r.read())["result"]["tools"]}
+    saved = {t["name"] for t in json.loads(MCP_TOOLS.read_text())["tools"]}
+    print(f"\nlive MCP tools: {sorted(live)}")
+    assert set(live) == saved and "valid one hour" in live["get_data"]
+
