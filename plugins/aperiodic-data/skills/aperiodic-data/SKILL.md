@@ -103,7 +103,8 @@ this skill's `to_canonical.py` maps Aperiodic files you already have into those 
   cast before summing or differencing.
 - **OKX raw sizes are contracts.** BTC-USDT-SWAP is 0.01 BTC per contract, ETH 0.1, SOL 1 (OKX
   instruments API, 2026-11-24). Binance and Hyperliquid sizes are already base units. Summing OKX
-  `amount` as BTC overstates volume 100x.
+  `amount` as BTC overstates volume 100x. `to_canonical.py` converts linear swaps once: it refuses
+  a file already converted and inverse (coin-margined) swaps, whose contract is a USD face value.
 - **Files are monthly before 2026-08-01 and daily after.** A monthly file is the whole month: the
   SDK trims metrics to your dates, but signed URLs from MCP or the REST API do not. Filter on `time`
   (metrics) or `exchange_timestamp` (raw) yourself.

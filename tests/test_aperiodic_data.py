@@ -125,6 +125,34 @@ def test_to_canonical_cli_round_trip(tmp_path):
     assert pd.read_parquet(dst)["size"].sum() == pytest.approx(2.53)
 
 
+def test_epoch_number_timestamps_are_not_read_as_nanoseconds(tmp_path):
+    """A CSV export turns the raw timestamp columns into epoch microseconds; pandas alone reads
+    those as nanoseconds and lands in 1970."""
+    raw = _raw_trades()
+    raw["exchange_timestamp"] = raw["exchange_timestamp"].dt.as_unit("ns").astype("int64") // 1000   # us
+    raw["local_timestamp"] = raw["local_timestamp"].dt.as_unit("ns").astype("int64") // 10**6   # ms
+    out = tc.map_raw(raw, kind="trades", venue="binance-futures", symbol="perpetual-BTC-USDT:USDT")
+    assert out["ts_event"].iloc[0] == pd.Timestamp("2025-06-01 00:00:00.001", tz="UTC")
+    assert out["ts_recv"].iloc[0] == pd.Timestamp("2025-06-01 00:00:00.011", tz="UTC")
+
+
+def test_okx_sizes_are_never_converted_twice_and_inverse_swaps_are_refused():
+    once = tc.map_raw(_raw_trades(), kind="trades", venue="okx-perps", symbol="perpetual-BTC-USDT:USDT")
+    with pytest.raises(ValueError, match="converted before"):
+        tc.map_raw(once, kind="trades", venue="okx-perps", symbol="perpetual-BTC-USDT:USDT")
+    with pytest.raises(ValueError, match="inverse"):
+        tc.map_raw(_raw_trades(), kind="trades", venue="okx-perps", symbol="perpetual-BTC-USD:BTC",
+                   contract_value_override=100)
+
+
+def test_fetch_refuses_a_sample_with_a_conflicting_venue(monkeypatch, tmp_path):
+    """--sample btc-5m --exchange okx-perps fetched Binance but wrote okx-perps in the provenance."""
+    monkeypatch.setattr(qsio, "fetch_aperiodic", lambda *a, **k: pytest.fail("must not fetch"))
+    with pytest.raises(SystemExit, match="--sample fixes"):
+        fetch.main(["ohlcv", "--sample", "btc-5m", "--exchange", "okx-perps",
+                    "--out", str(tmp_path / "x.parquet")])
+
+
 # ---------------------------------------------------------------- offline: fetch.py
 
 class _Refused(Exception):

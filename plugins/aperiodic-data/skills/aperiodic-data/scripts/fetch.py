@@ -63,6 +63,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", required=True, help="output .parquet path")
     a = p.parse_args(argv)
 
+    if a.sample and (a.exchange or a.symbol or a.interval):
+        raise SystemExit("--sample fixes the venue, symbol and interval; drop --exchange, --symbol "
+                         "and --interval, or drop --sample to fetch that series with your key.")
     if a.sample and a.clock == "recv":
         raise SystemExit("The free sample is served on the exchange clock only; drop --clock recv.")
     if not a.sample and not all([a.exchange, a.symbol, a.interval, a.start, a.end]):

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build skills.json and the README's "By use case" section from the skills' frontmatter.
+"""Build skills.json, the README's "By use case" section and its skill-count badge from the skills' frontmatter.
 
     python3 tools/build_index.py           # write both
     python3 tools/build_index.py --check   # exit 1 if either is out of date (tools/check.py runs this)
@@ -20,6 +20,7 @@ REPO = "https://github.com/aperiodic-io/quant-skills"
 MARKETPLACE = "quant-skills"
 UTM = "utm_source=github&utm_medium=readme&utm_campaign=quant-skills"
 START, END = "<!-- use-cases:start -->", "<!-- use-cases:end -->"
+BADGE = re.compile(r"(badge/Agent%20Skills-)\d+(-)")
 
 # Ids match aperiodic.io's /use-cases/<slug> where a page exists.
 USE_CASES = [
@@ -142,18 +143,24 @@ def splice(text: str, body: str) -> str:
     return f"{pre}{START}\n{body}\n{END}{post}"
 
 
+def badge(text: str, n: int) -> str:
+    if not BADGE.search(text):
+        raise SystemExit("README.md: the 'Agent Skills' badge was not found")
+    return BADGE.sub(rf"\g<1>{n}\g<2>", text)
+
+
 def main() -> int:
     check = "--check" in sys.argv
     items = skills()
     want_json = index_json(items)
     readme = ROOT / "README.md"
-    want_readme = splice(readme.read_text(), readme_section(items))
+    want_readme = badge(splice(readme.read_text(), readme_section(items)), len(items))
     out_json = ROOT / "skills.json"
     stale = []
     if not out_json.exists() or out_json.read_text() != want_json:
         stale.append("skills.json")
     if readme.read_text() != want_readme:
-        stale.append("README.md (use-cases section)")
+        stale.append("README.md (use-cases section or skill-count badge)")
     if check:
         for s in stale:
             print(f"{s} is out of date: run python3 tools/build_index.py")

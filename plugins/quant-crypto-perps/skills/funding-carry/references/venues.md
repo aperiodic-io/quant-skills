@@ -52,7 +52,8 @@ API: https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/info-end
 - Paid every hour. The rate is computed as an 8-hour rate and one eighth of it is paid each hour.
 - Rate = average premium index + clamp(interest - premium, -0.05%, +0.05%); interest 0.01% per 8h,
   i.e. 0.00125% per hour.
-- Capped at 0.5% per hour. Premium sampled every 5 seconds and averaged over the hour.
+- Capped at 0.5% per hour, for every asset (Funding page, re-read 2026-11-26). Premium sampled
+  every 5 seconds and averaged over the hour.
 - Positive rate: longs pay shorts.
 - Payment = position size x **oracle price** x rate (not mark).
 - The API reports the hourly rate actually paid: `predictedFundings` shows `HlPerp` at 0.0000125
@@ -76,5 +77,6 @@ https://www.okx.com/help/perps-funding-fee-mechanism (read 2026-11-24).
 - Payment = position value x rate, position value at **mark price** (USDT/USDC-margined:
   contracts x contract size x multiplier x mark). Coin-margined contracts divide by mark instead.
 - OKX's funding-rate history API (v5 `public/funding-rate-history`) is recalled to return
-  `fundingTime`, `fundingRate` and `realizedRate`; this was not re-read on 2026-11-24, so check the
-  field names before use, and prefer the rate that was realized over the one forecast.
+  `fundingTime`, `fundingRate` and `realizedRate` (numbers as strings); this was not re-read on
+  2026-11-24, so check the field names before use, and prefer the rate that was realized over the
+  one forecast (`carry.py` reads `realizedRate` first when both are present).

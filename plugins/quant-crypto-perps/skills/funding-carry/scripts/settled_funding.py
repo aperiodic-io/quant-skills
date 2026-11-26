@@ -35,13 +35,20 @@ import qsio  # noqa: E402
 DEFAULT_INTERVAL_H = {"binance": 8, "okx": 8, "hyperliquid": 1}
 HOURS_PER_YEAR = 8760.0
 TIME_NAMES = ["settle_ts", "fundingTime", "funding_time", "calc_time", "time", "ts", "ts_event"]
-RATE_NAMES = ["rate", "fundingRate", "funding_rate", "last_funding_rate", "realizedRate"]
+# realizedRate (OKX: the rate actually charged) before fundingRate (OKX: the forecast; Binance and
+# Hyperliquid: the settled rate, and they have no realizedRate column).
+RATE_NAMES = ["rate", "realizedRate", "fundingRate", "funding_rate", "last_funding_rate"]
 INTERVAL_NAMES = ["interval_h", "funding_interval_hours", "fundingIntervalHours"]
 UPDATE_NAMES = ["funding_rate_update_frequency", "n_updates", "updates"]
 
 
 def parse_time(s: pd.Series) -> pd.Series:
-    """Datetimes, ISO strings, or epoch numbers (unit inferred from magnitude) to UTC."""
+    """Datetimes, ISO strings, or epoch numbers (unit inferred from magnitude) to UTC.
+    Epoch numbers sent as strings (OKX's API sends "1703059200000") count as numbers."""
+    if not pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_datetime64_any_dtype(s):
+        num = pd.to_numeric(s, errors="coerce")
+        if num.notna().any() and num.notna().sum() == s.notna().sum():
+            s = num
     if pd.api.types.is_numeric_dtype(s):
         v = float(pd.Series(s).dropna().abs().median())
         unit = "ns" if v > 1e17 else "us" if v > 1e14 else "ms" if v > 1e11 else "s"
@@ -54,24 +61,35 @@ def first_col(df: pd.DataFrame, names: list[str]) -> str | None:
 
 
 def read_table(path: str) -> pd.DataFrame:
-    """CSV, CSV inside a .zip (Binance's archive), or Parquet."""
+    """CSV, CSV inside a .zip (Binance's archive), Parquet, or an API's JSON answer saved to a
+    file (Hyperliquid's fundingHistory list, or OKX's {"data": [...]} envelope)."""
     p = Path(path)
     if not p.exists():
         raise SystemExit(f"{p} does not exist")
-    if p.suffix == ".parquet":
+    suffix = p.suffix.lower()
+    if suffix == ".parquet":
         return pd.read_parquet(p)
-    if p.suffix in (".csv", ".zip", ".gz", ".txt"):
+    if suffix in (".csv", ".zip", ".gz", ".txt"):
         return pd.read_csv(p)
-    raise SystemExit(f"{p}: expected .csv, .zip (one CSV inside), or .parquet")
+    if suffix == ".json":
+        obj = json.loads(p.read_text())
+        if isinstance(obj, dict) and isinstance(obj.get("data"), list):
+            obj = obj["data"]
+        if not isinstance(obj, list):
+            raise SystemExit(f"{p}: expected a JSON list of settlements (or {{\"data\": [...]}})")
+        return pd.DataFrame(obj)
+    raise SystemExit(f"{p}: expected .csv, .zip (one CSV inside), .parquet or .json")
 
 
 def infer_interval_h(settle_ts: pd.Series, default_h: float) -> pd.Series:
-    """Interval of each settlement = hours since the previous one, rounded to the hour.
-    The first row takes the next gap (or default_h if there is only one row)."""
+    """Interval of each settlement = hours since the previous one, rounded to the hour, and at
+    most default_h (the venue's longest interval): a longer gap is a missing settlement, not a
+    longer interval, so it stays visible as a gap. The first row takes the next gap (or
+    default_h if there is only one row)."""
     gaps = settle_ts.diff().dt.total_seconds().div(3600).round()
     if len(gaps) > 1:
         gaps.iloc[0] = gaps.iloc[1]
-    return gaps.fillna(default_h)
+    return gaps.fillna(default_h).clip(upper=default_h)
 
 
 def load_venue_history(path: str, default_h: float) -> tuple[pd.DataFrame, str]:
@@ -99,13 +117,15 @@ def load_venue_history(path: str, default_h: float) -> tuple[pd.DataFrame, str]:
     return out.sort_values("settle_ts").reset_index(drop=True), how
 
 
-def fixed_schedule(start: pd.Timestamp, end: pd.Timestamp, interval_h: float) -> pd.DataFrame:
-    """Settlements every interval_h hours aligned to 00:00 UTC, in [start, end)."""
+def fixed_schedule(start: pd.Timestamp, end: pd.Timestamp, interval_h: float,
+                   inclusive: str = "left") -> pd.DataFrame:
+    """Settlements every interval_h hours aligned to 00:00 UTC, in [start, end) (inclusive="both":
+    [start, end], for an end that is the close of the last bar)."""
     step = pd.Timedelta(hours=interval_h)
     first = start.floor("D")
     while first < start:
         first += step
-    times = pd.date_range(first, end, freq=step, inclusive="left")
+    times = pd.date_range(first, end, freq=step, inclusive=inclusive)
     return pd.DataFrame({"settle_ts": times, "interval_h": float(interval_h)})
 
 
@@ -220,14 +240,18 @@ def main(argv: list[str] | None = None) -> int:
     data_start, data_end = bars[tc].iloc[0], bars[tc].iloc[-1] + bar
     start = pd.Timestamp(args.start, tz="UTC") if args.start else data_start
     end = pd.Timestamp(args.end, tz="UTC") if args.end else data_end
+    # --end is exclusive; without it the window runs to the CLOSE of the last bar, and the
+    # settlement at that instant is in the data (it is the last bar's value), so keep it.
+    end_incl = "left" if args.end else "both"
 
     default_h = args.interval_h or DEFAULT_INTERVAL_H[args.venue]
     if args.venue_history:
         sched, how = load_venue_history(args.venue_history, default_h)
-        sched = sched[(sched["settle_ts"] >= start) & (sched["settle_ts"] < end)].reset_index(drop=True)
+        before_end = sched["settle_ts"] < end if args.end else sched["settle_ts"] <= end
+        sched = sched[(sched["settle_ts"] >= start) & before_end].reset_index(drop=True)
         sched_note = f"settlement times from {args.venue_history} ({how})"
     else:
-        sched = fixed_schedule(start, end, default_h)
+        sched = fixed_schedule(start, end, default_h, inclusive=end_incl)
         sched_note = (f"fixed {default_h:g}h schedule from 00:00 UTC ({args.venue} default). Venues "
                       "change intervals (Binance 4h/1h, OKX escalation): confirm with the venue's "
                       "history (--venue-history)")

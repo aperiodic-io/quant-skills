@@ -246,3 +246,89 @@ def test_eval_nvda_zeros_confirmed_and_long_paid():
           "| zeros dropped", round(nz, 4), "| hourly bars x 8760", round(bars["funding_rate"].mean() * 8760, 3))
     assert v["zeros_confirmed_by_venue"] == v["rebuilt_zeros"] == 69
     assert round(r["apr_simple"], 3) == -0.031 and round(nz, 3) == 0.127
+
+
+# ------------------------------------------------------ regressions (review 2026-11-26)
+
+import json  # noqa: E402
+
+
+def test_ledger_refuses_running_estimate_bars(tmp_path):
+    """Estimate bars passed as settlements counted every bar as a payment (NVDA: -27% a year
+    instead of -3.1%; BTC 5m: 691%). They must be sent to settled_funding.py instead."""
+    d = EVALS / "funding-carry--nvda-zeros" / "data"
+    with pytest.raises(SystemExit, match="settled_funding.py"):
+        carry.load_settlements(str(d / "nvda_funding_1h_2026-07.csv"), "binance")
+    bars = _estimate_bars()[["time", "funding_rate"]]        # no update column: 5 minutes apart
+    f = tmp_path / "bars.csv"
+    bars.to_csv(f, index=False)
+    with pytest.raises(SystemExit, match="running estimates"):
+        carry.load_settlements(str(f), "binance")
+
+
+def test_default_window_keeps_the_settlement_at_the_last_bar_close(tmp_path, capsys):
+    """Without --end the window ran to the last bar's close EXCLUSIVE, dropping the settlement
+    that the last bar holds (2025-06-01 00:00 = the bar stamped 2025-05-31 23:55)."""
+    src = EVALS / "funding-carry--aperiodic-estimate-bars" / "data" / "btc_funding_5m_2025-05-20_31.csv"
+    out = tmp_path / "settled.csv"
+    assert sf.main(["--input", str(src), "--venue", "binance", "--out", str(out)]) == 0
+    capsys.readouterr()
+    rows = pd.read_csv(out, parse_dates=["settle_ts"]).set_index("settle_ts")
+    last = rows.loc[pd.Timestamp("2025-06-01 00:00", tz="UTC")]
+    assert last["status"] == "ok" and last["rate"] == -5.68e-06
+    df, _ = carry.load_settlements(str(out), "binance")
+    _, r = carry.ledger(df, "short", notional=5_000_000)
+    assert r["settlements"] == 36 and round(r["payment_total"], 2) == 11139.35
+
+
+def test_missing_settlement_is_flagged_when_the_interval_is_inferred(tmp_path):
+    """A dropped 8h settlement used to be read as one 16h interval, so no gap was ever flagged."""
+    times = pd.date_range("2026-01-01 08:00", periods=30, freq="8h", tz="UTC").delete(10)
+    f = tmp_path / "api.csv"
+    _write_api_csv(f, times, np.full(29, 0.0001))
+    df, notes = carry.load_settlements(str(f), "binance")
+    assert set(df["interval_h"]) == {8.0}
+    _, r = carry.ledger(df, "short", notional=1.0)
+    assert r["gaps_longer_than_interval"] == 1 and r["hours_covered"] == 30 * 8
+
+
+def test_okx_json_uses_the_realized_rate_and_string_epochs(tmp_path):
+    t = pd.date_range("2026-03-01 08:00", periods=6, freq="8h", tz="UTC")
+    data = [{"instId": "BTC-USDT-SWAP", "fundingTime": str(x.value // 10**6), "fundingRate": "0.0003",
+             "realizedRate": "0.0001", "method": "current_period"} for x in t]
+    f = tmp_path / "okx.json"
+    f.write_text(json.dumps({"code": "0", "msg": "", "data": data[::-1]}))   # OKX sends newest first
+    df, notes = carry.load_settlements(str(f), "okx")
+    assert df["settle_ts"].tolist() == list(t) and (df["rate"] == 0.0001).all()
+    assert any("realizedRate" in n for n in notes)
+    hl = tmp_path / "hl.json"                                  # Hyperliquid fundingHistory: a list
+    hl.write_text(json.dumps([{"coin": "BTC", "fundingRate": "0.0000125", "premium": "0.0",
+                               "time": int(x.value // 10**6)} for x in
+                              pd.date_range("2026-03-01 01:00", periods=24, freq="1h", tz="UTC")]))
+    df, _ = carry.load_settlements(str(hl), "hyperliquid")
+    _, r = carry.ledger(df, "short", notional=1.0)
+    assert r["settlements"] == 24 and r["apr_simple"] == pytest.approx(0.0000125 * 8760)
+
+
+def test_mean_rate_per_hour_is_time_weighted():
+    """9 x 8h at 0.01% then 24 x 1h at 0.01%: per hour it is 72 + 24 hours. An unweighted mean
+    of per-settlement hourly rates would let the 1h settlements dominate."""
+    times, ints = _mixed_schedule()
+    times, ints = times[np.r_[0:9, 15:39]], ints[np.r_[0:9, 15:39]]
+    df = pd.DataFrame({"settle_ts": times, "rate": 0.0001, "interval_h": ints})
+    _, r = carry.ledger(df, "long", notional=1.0)
+    assert r["mean_rate_per_hour"] == pytest.approx(33 * 0.0001 / r["hours_covered"])
+    assert r["mean_rate_per_hour"] * 8760 == pytest.approx(-r["apr_simple"])
+
+
+def test_cli_inputs_that_cannot_give_a_number_fail_with_what_to_pass(tmp_path):
+    f = tmp_path / "api.csv"
+    _write_api_csv(f, pd.date_range("2026-03-01 08:00", periods=5, freq="8h", tz="UTC"), np.full(5, 1e-4))
+    with pytest.raises(SystemExit, match="--notional"):
+        carry.main(["ledger", "--input", str(f), "--side", "long", "--qty", "2"])
+    with pytest.raises(SystemExit, match="--days"):
+        carry.main(["basis-trade", "--qty", "1", "--spot-entry", "100", "--perp-entry", "101",
+                    "--spot-exit", "100", "--perp-exit", "100", "--funding-received", "1",
+                    "--spot-financing-apr", "0.05"])
+    with pytest.raises(SystemExit, match="positive"):
+        carry.quote(["x=0.01%@0"])

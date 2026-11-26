@@ -32,3 +32,8 @@ def test_use_cases_list_their_skills_and_site_pages_match_aperiodic_slugs():
     for u in doc["use_cases"]:
         if u["website"]:
             assert u["website"] == f"https://aperiodic.io/use-cases/{u['id']}"
+
+
+def test_the_readme_badge_counts_the_skills():
+    doc = json.loads((ROOT / "skills.json").read_text())
+    assert f"Agent%20Skills-{len(doc['skills'])}-" in (ROOT / "README.md").read_text()

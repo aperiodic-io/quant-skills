@@ -30,7 +30,7 @@ import pandas as pd
 
 __all__ = [
     "FREE_SAMPLES", "INTERVAL_SECONDS", "periods_per_year", "interval_timedelta",
-    "load_table", "fetch_aperiodic", "add_known_at", "add_source_args", "load_from_args",
+    "load_table", "to_utc", "fetch_aperiodic", "add_known_at", "add_source_args", "load_from_args",
 ]
 
 # The free, no-key slices, as Aperiodic publishes them (aperiodic.io/llms.txt). Every metrics
@@ -59,7 +59,7 @@ def interval_timedelta(interval: str) -> timedelta:
     return timedelta(seconds=INTERVAL_SECONDS[interval])
 
 
-def periods_per_year(interval: str, calendar: str = "24/7") -> float:
+def periods_per_year(interval: str | float, calendar: str = "24/7") -> float:
     """Bars per year. Crypto and perps trade 24/7: 365 days, not 252.
 
     calendar="24/7" (default): 365 * 86400 / interval seconds.
@@ -70,7 +70,9 @@ def periods_per_year(interval: str, calendar: str = "24/7") -> float:
         raise ValueError("calendar must be '24/7' or 'equity'")
     if isinstance(interval, str) and interval in _FIXED_PER_YEAR:
         return _FIXED_PER_YEAR[interval]
-    sec = INTERVAL_SECONDS[interval] if isinstance(interval, str) else float(interval)
+    sec = interval_timedelta(interval).total_seconds() if isinstance(interval, str) else float(interval)
+    if not sec > 0:
+        raise ValueError(f"the bar interval must be positive, got {interval!r} seconds")
     if calendar == "24/7":
         return 365 * 86400 / sec
     if sec >= 86400:
@@ -79,26 +81,72 @@ def periods_per_year(interval: str, calendar: str = "24/7") -> float:
 
 
 def _to_float64(df: pd.DataFrame) -> pd.DataFrame:
-    f32 = [c for c in df.columns if str(df[c].dtype) in ("float32", "Float32")]
+    f32 = [c for c in df.columns if str(df[c].dtype) in ("float16", "float32", "Float32")]
     if f32:
         df = df.astype({c: "float64" for c in f32})
     return df
 
 
+# Epoch integers by magnitude, for timestamps after 1973: seconds ~1.7e9, ms ~1.7e12, us ~1.7e15.
+_EPOCH_UNITS = ((1e11, "s"), (1e14, "ms"), (1e17, "us"))
+
+
+def to_utc(values: pd.Series, name: str = "time") -> pd.Series:
+    """Parse a time column to UTC. Strings without an offset are read as UTC.
+
+    Integer or float epochs get their unit from their magnitude (s, ms, us or ns), because
+    `pd.to_datetime` reads every number as nanoseconds: Binance's millisecond `T` would land in
+    January 1970. A row that does not parse is an error, not a silent NaT."""
+    if pd.api.types.is_bool_dtype(values):
+        raise ValueError(f"'{name}' is boolean, not a time")
+    if pd.api.types.is_numeric_dtype(values):
+        mag = float(values.abs().max()) if values.notna().any() else 0.0
+        unit = next((u for lim, u in _EPOCH_UNITS if mag < lim), "ns")
+        t = pd.to_datetime(values, unit=unit, utc=True)
+        print(f"Note: '{name}' holds epoch numbers; read them as {unit} since 1970-01-01 UTC "
+              f"(first {t.iloc[0] if len(t) else 'n/a'}).", file=sys.stderr)
+    else:
+        try:
+            t = pd.to_datetime(values, utc=True)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"'{name}' does not parse as a time: {exc}") from exc
+    bad = int(t.isna().sum())
+    if bad:
+        first = int(t.isna().to_numpy().argmax())
+        raise ValueError(f"'{name}': {bad} empty or unparseable value(s), the first at row {first}; "
+                         "drop or fix them before analysis")
+    return t
+
+
+_PARQUET = {".parquet", ".pq"}
+_CSV = {".csv", ".txt"}
+_COMPRESSED = {".gz", ".bz2", ".zip", ".xz", ".zst"}
+
+
 def load_table(path: str | Path, time_col: str = "time") -> pd.DataFrame:
-    """Read your own Parquet or CSV. Parses `time_col` to UTC, sorts nothing silently:
-    an unsorted or duplicated time column is an error you should see."""
+    """Read your own Parquet or CSV (also .csv.gz and .tsv). Parses `time_col` to UTC (epoch
+    numbers too, see `to_utc`), sorts nothing silently: an unsorted or duplicated time column is
+    an error you should see. A time index saved with the Parquet file is turned back into a column."""
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"{path} does not exist")
-    if path.suffix == ".parquet":
+    suffixes = [x.lower() for x in path.suffixes]
+    inner = suffixes[-2] if len(suffixes) > 1 and suffixes[-1] in _COMPRESSED else (suffixes or [""])[-1]
+    if inner in _PARQUET:
         df = pd.read_parquet(path)
-    elif path.suffix in (".csv", ".txt"):
+    elif inner in _CSV:
         df = pd.read_csv(path)
+    elif inner == ".tsv":
+        df = pd.read_csv(path, sep="\t")
     else:
-        raise ValueError(f"{path}: expected .parquet or .csv")
+        raise ValueError(f"{path}: expected .parquet or .csv (or .csv.gz, .tsv)")
+    if time_col not in df.columns and time_col in (df.index.names or []):
+        df = df.reset_index()
     if time_col in df.columns:
-        t = pd.to_datetime(df[time_col], utc=True)
+        try:
+            t = to_utc(df[time_col], time_col)
+        except ValueError as exc:
+            raise ValueError(f"{path}: {exc}") from None
         df[time_col] = t
         if not t.is_monotonic_increasing:
             raise ValueError(f"{path}: '{time_col}' is not sorted ascending; sort it and check why")
@@ -116,6 +164,8 @@ def add_known_at(df: pd.DataFrame, interval: str, time_col: str = "time",
     label="left" (Aperiodic, Binance klines, most vendors): time is the bar's open, so
     known_at = time + interval. label="right": time is already the close.
     """
+    if label not in ("left", "right"):
+        raise ValueError("label must be 'left' (time is the bar's open) or 'right' (its close)")
     out = df.copy()
     t = pd.to_datetime(out[time_col], utc=True)
     out["known_at"] = t + interval_timedelta(interval) if label == "left" else t
@@ -180,9 +230,11 @@ def fetch_aperiodic(dataset: str, *, sample: str | None = None, exchange: str | 
         else:
             df = ap.get_metrics(metric=dataset, **kw)
         df = pd.DataFrame(df)
-        if cache:
+        if cache:  # write then rename, so an interrupted fetch never leaves a truncated cache file
             cached.parent.mkdir(parents=True, exist_ok=True)
-            df.to_parquet(cached)
+            tmp = cached.with_name(f".{cached.name}.{os.getpid()}.tmp")
+            df.to_parquet(tmp)
+            os.replace(tmp, cached)
     if "time" in df.columns:
         df["time"] = pd.to_datetime(df["time"], utc=True)
         df = df.sort_values("time").reset_index(drop=True)
@@ -209,11 +261,20 @@ def add_source_args(parser, default_dataset: str | None = None) -> None:
 def load_from_args(args, dataset: str | None = None) -> tuple[pd.DataFrame, str]:
     """Load per the standard flags. Returns (frame, provenance line)."""
     if args.source == "aperiodic":
+        if getattr(args, "input", None):
+            raise SystemExit("pass either --input your_file (your own data) or --source aperiodic "
+                             "(the free sample), not both")
         ds = dataset or args.dataset
+        if not ds:
+            raise SystemExit("--source aperiodic needs --dataset (e.g. ohlcv, flow, funding)")
         df = fetch_aperiodic(ds, sample=args.sample)
         s = FREE_SAMPLES[args.sample]
         return df, (f"Aperiodic {ds}, {s['symbol']} on {s['exchange']}, {s['interval']}, "
                     f"{s['start']} to {s['end']} (free sample)")
     if not args.input:
         raise SystemExit("pass --input your_file.parquet (or --source aperiodic for the free sample)")
-    return load_table(args.input, time_col=args.time_col), f"your file {args.input}"
+    try:
+        df = load_table(args.input, time_col=args.time_col)
+    except (FileNotFoundError, ValueError) as exc:  # a message to act on, not a traceback
+        raise SystemExit(f"error: {exc}") from None
+    return df, f"your file {args.input}"

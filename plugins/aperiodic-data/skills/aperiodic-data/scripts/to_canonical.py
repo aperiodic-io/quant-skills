@@ -58,6 +58,12 @@ def to_float64(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _utc(s: pd.Series) -> pd.Series:
+    """Datetimes or strings to UTC; epoch numbers (a CSV export of a timestamp column) by their
+    magnitude: s, ms, us (Aperiodic's raw resolution) or ns. pandas alone would read them as ns."""
+    if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
+        v = float(s.dropna().abs().median()) if s.notna().any() else 0.0
+        unit = "ns" if v > 1e17 else "us" if v > 1e14 else "ms" if v > 1e11 else "s"
+        return pd.to_datetime(s, unit=unit, utc=True)
     return pd.to_datetime(s, utc=True)
 
 
@@ -65,6 +71,11 @@ def contract_value(venue: str, symbol: str, override: float | None) -> float | N
     """Base units per contract, or None when sizes are already in base units."""
     if venue != "okx-perps":
         return None
+    parts = symbol.split("-")
+    if len(parts) >= 3 and ":" in symbol and symbol.split(":")[1].split("-")[0] == parts[1]:
+        raise ValueError(f"{symbol} is an inverse (coin-margined) OKX swap: a contract is a fixed "
+                         "USD face value, so base units = contracts x face value / price, not a "
+                         "constant. This script converts linear swaps only; convert it yourself.")
     if override is not None:
         return float(override)
     if symbol in OKX_CONTRACT_VALUE:
@@ -101,6 +112,10 @@ def map_raw(df: pd.DataFrame, *, kind: str, venue: str, symbol: str,
     if "exchange_timestamp_kind" in out.columns:
         out["ts_event_modelled"] = out.pop("exchange_timestamp_kind").astype(str).eq("modelled")
     cv = contract_value(venue, symbol, contract_value_override) if kind in SIZE_COLS else None
+    done = [c for c in SIZE_COLS.get(kind, []) if f"{c}_contracts" in df.columns]
+    if cv is not None and done:
+        raise ValueError(f"the input already has {done[0]}_contracts: it was converted before. "
+                         "Converting again would shrink sizes once more; pass the original file.")
     if cv is not None:
         for c in SIZE_COLS[kind]:
             if c in out.columns:
