@@ -197,6 +197,7 @@ def evaluate(df: pd.DataFrame, signal: str, *, price_col: str | None = "close",
     out["halves"] = [slope_t(xs[:half], ys[:half], h0 - 1, kernel)["ic"],
                      slope_t(xs[half:], ys[half:], h0 - 1, kernel)["ic"]]
     out["horizons_tried"] = len(horizons)
+    out["bonferroni_t"] = bonferroni_t(len(horizons))
     return out
 
 
@@ -223,33 +224,57 @@ def fit_half_life(k, ic, t) -> dict:
     return dict(half_life_bars=hl, A=float(A), lam=float(lam), note=note)
 
 
+def _row_corr(a: pd.DataFrame, b: pd.DataFrame, rank: bool) -> pd.Series:
+    """Correlation across the columns of each row (one date, many assets), on the cells where both
+    are present; NaN for a row with fewer than 3 such cells or no spread. rank=True is Spearman
+    (average ranks for ties, as scipy.stats.spearmanr)."""
+    m = a.notna() & b.notna()
+    a, b = a.where(m), b.where(m)
+    if rank:
+        a, b = a.rank(axis=1), b.rank(axis=1)
+    a, b = a.sub(a.mean(axis=1), axis=0), b.sub(b.mean(axis=1), axis=0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        r = (a * b).sum(axis=1) / np.sqrt((a * a).sum(axis=1) * (b * b).sum(axis=1))
+    return r.where(m.sum(axis=1) >= 3).replace([np.inf, -np.inf], np.nan)
+
+
 def evaluate_panel(df: pd.DataFrame, signal: str, asset_col: str, time_col: str = "time", *,
-                   price_col: str = "close", horizons=(1, 3, 6, 12), latency: int = 0,
-                   kernel: str = "uniform") -> dict:
-    """Cross-sectional rank IC per date, then its mean with a HAC t-stat (h-1 lags)."""
-    df = df.sort_values([asset_col, time_col]).copy()
-    g = df.groupby(asset_col, group_keys=False)
-    df["_r1"] = df[price_col] / g[price_col].shift(1) - 1.0
-    out = dict(signal=signal, panel=True, assets=int(df[asset_col].nunique()))
+                   price_col: str | None = "close", ret_col: str | None = None, horizons=(1, 3, 6, 12),
+                   latency: int = 0, kernel: str = "uniform", grid: pd.DatetimeIndex | None = None) -> dict:
+    """Cross-sectional IC per date (rank and Pearson), then the mean with a HAC t-stat (h-1 lags).
 
-    def daily_ic(col):
-        sub = df[[time_col, signal, col]].dropna()
-        ics = sub.groupby(time_col).apply(
-            lambda x: stats.spearmanr(x[signal], x[col])[0] if len(x) >= 3 else np.nan,
-            include_groups=False).dropna()
-        return ics
-
-    c = daily_ic("_r1")
+    The panel is laid out as dates x assets first, so "h bars ahead" is h rows of the date axis for
+    every asset: a missing (asset, date) row is a NaN, never a return that silently spans two bars.
+    The date axis is `grid` if given (a regular 24/7 grid), else every date in the file."""
+    t = pd.to_datetime(df[time_col], utc=True)
+    wide = lambda col: df.assign(**{time_col: t}).pivot(index=time_col, columns=asset_col, values=col)  # noqa: E731
+    S = wide(signal).astype(float)
+    dates = grid if grid is not None else S.index.sort_values()
+    S = S.reindex(dates)
+    if ret_col:
+        R1 = wide(ret_col).astype(float).reindex(dates)
+        lr = np.log1p(R1)
+        fwd = lambda h: np.expm1(lr.rolling(h).sum().shift(-(latency + h)))  # noqa: E731
+    else:
+        P = wide(price_col).astype(float).reindex(dates)
+        R1 = P / P.shift(1) - 1.0
+        fwd = lambda h: P.shift(-(latency + h)) / P.shift(-latency) - 1.0  # noqa: E731
+    out = dict(signal=signal, panel=True, assets=int(S.shape[1]), dates_in_axis=int(len(dates)),
+               latency_bars=latency, kernel=kernel)
+    c = _row_corr(S, R1, rank=True).dropna()
     out["contemporaneous"] = dict(rank_ic=float(c.mean()), t=_mean_t(c.to_numpy(), 0, kernel), dates=len(c))
     rows = []
     for h in horizons:
-        df[f"_f{h}"] = g[price_col].transform(lambda p: p.shift(-(latency + h)) / p.shift(-latency) - 1)
-        ics = daily_ic(f"_f{h}")
+        F = fwd(h)
+        ics = _row_corr(S, F, rank=True).dropna()
+        pic = _row_corr(S, F, rank=False).dropna()
         rows.append(dict(h=h, rank_ic=float(ics.mean()), t_hac=_mean_t(ics.to_numpy(), h - 1, kernel),
                          t_naive=_mean_t(ics.to_numpy(), 0, kernel), ic_ir=float(ics.mean() / ics.std()),
+                         ic=float(pic.mean()), t_ic_hac=_mean_t(pic.to_numpy(), h - 1, kernel),
                          dates=len(ics)))
     out["predictive"] = rows
     out["horizons_tried"] = len(horizons)
+    out["bonferroni_t"] = bonferroni_t(len(horizons))
     return out
 
 
@@ -270,18 +295,23 @@ def _f(x, nd=3):
 
 
 def markdown(res: dict, interval: str, prov: str) -> str:
+    cal = {"24/7": f"24/7 (a missing bar is a gap: {res.get('missing_bars', 0)} left empty)",
+           "equity": "equity (the file's dates are the bars; nights and weekends are not gaps)"}
     out = [f"# Signal evaluation: `{res['signal']}`", "", f"Data: {prov}. Bars left-labelled; "
-           f"forward returns start at the bar's close + {res.get('latency_bars', 0)} bar(s).", ""]
+           f"forward returns start at the bar's close + {res.get('latency_bars', 0)} bar(s)."
+           + (f" Calendar: {cal[res['calendar']]}." if res.get("calendar") in cal else ""), ""]
     c = res["contemporaneous"]
     if res.get("panel"):
-        out += [f"Cross-sectional rank IC over {res['assets']} assets.", "",
+        out += [f"Cross-sectional IC per date over {res['assets']} assets, then its mean over dates; "
+                f"t-stats on the series of daily ICs ({res['kernel']} kernel, h-1 lags).", "",
                 f"**Contemporaneous (same bar, NOT a prediction):** rank IC {_f(c['rank_ic'])}, "
-                f"t {_f(c['t'], 1)}", "", "| h (bars) | rank IC | t (HAC) | t (naive) | IC IR | dates |",
-                "|---|---|---|---|---|---|"]
+                f"t {_f(c['t'], 1)}", "",
+                "| h (bars) | rank IC | t (HAC) | t (naive) | IC IR | Pearson IC | t (HAC) | dates |",
+                "|---|---|---|---|---|---|---|---|"]
         for r in res["predictive"]:
             out.append(f"| {r['h']} | {_f(r['rank_ic'], 4)} | {_f(r['t_hac'], 2)} | {_f(r['t_naive'], 2)} | "
-                       f"{_f(r['ic_ir'], 3)} | {r['dates']} |")
-        return "\n".join(out)
+                       f"{_f(r['ic_ir'], 3)} | {_f(r['ic'], 4)} | {_f(r['t_ic_hac'], 2)} | {r['dates']} |")
+        return "\n".join(out + ["", _tried(res)])
     out += [f"**Contemporaneous (same bar, NOT a prediction):** IC {_f(c['ic'])}, rank IC "
             f"{_f(c['rank_ic'])}, t {_f(c['t'], 1)}, n {c['n']}", "",
             f"**Predictive** (HAC: {res['kernel']} kernel, h-1 lags)", "",
@@ -309,9 +339,21 @@ def markdown(res: dict, interval: str, prov: str) -> str:
             f"{_f(t['sign_rule_breakeven_bps_per_side'], 3)} bp per side.", "",
             f"**Stability:** IC at h = {res['predictive'][0]['h']}: first half {_f(res['halves'][0], 4)}, "
             f"second half {_f(res['halves'][1], 4)}.", "",
-            f"Horizons tried: {res['horizons_tried']}. Report all of them; if one is picked after "
-            "looking, deflate it (overfitting-control)."]
+            _tried(res)]
     return "\n".join(out)
+
+
+def bonferroni_t(k: int, alpha: float = 0.05) -> float:
+    """|t| a two-sided test needs to keep a 5% family-wise error over k horizons (Bonferroni).
+    Conservative: the horizons share bars, so their t-stats are positively correlated."""
+    return float(stats.norm.ppf(1 - alpha / (2 * k)))
+
+
+def _tried(res: dict) -> str:
+    k = res["horizons_tried"]
+    return (f"Horizons tried: {k}. Report all of them. Picking the best after looking is a selection: "
+            f"over {k} horizons a 5% test needs |t| > {res['bonferroni_t']:.2f} (Bonferroni), and a "
+            "signal or lag chosen too goes to overfitting-control.")
 
 
 def _load_panel(path: str, time_col: str, asset_col: str) -> pd.DataFrame:
@@ -326,23 +368,29 @@ def _load_panel(path: str, time_col: str, asset_col: str) -> pd.DataFrame:
     return df
 
 
-def _regular_grid(df: pd.DataFrame, time_col: str, interval: str) -> pd.DataFrame:
-    """Forward returns are counted in rows, so a missing bar would make "h bars ahead" span h+1
-    bars of time. Reindex onto the full bar grid (missing bars become NaN rows) and say so."""
+def _calendar(t: pd.Series, interval: str, calendar: str) -> str:
+    """'24/7': bars sit on a regular grid and a missing bar is a gap. 'equity': the file's own dates
+    are the trading calendar, so a night, weekend or holiday is not a gap and "h bars ahead" is h
+    rows. 'auto' picks equity when the file spans two weeks or more without one Saturday or Sunday
+    (UTC) bar. Calendar months (1mo) are not a fixed step, so they always count rows."""
+    if interval == "1mo":
+        return "equity"
+    if calendar != "auto":
+        return calendar
+    tu = t.drop_duplicates()
+    no_weekend = not (tu.dt.day_of_week >= 5).any()
+    return "equity" if no_weekend and tu.max() - tu.min() >= pd.Timedelta(days=14) else "24/7"
+
+
+def _regular_grid(t: pd.Series, time_col: str, interval: str) -> pd.DatetimeIndex:
+    """The full 24/7 bar grid. Forward returns are counted in rows, so a missing bar would make
+    "h bars ahead" span h+1 bars of time: on this grid a missing bar is a NaN row instead."""
     step = pd.Timedelta(seconds=qsio.INTERVAL_SECONDS[interval])
-    t = pd.to_datetime(df[time_col], utc=True)
-    off = (t - t.iloc[0]) % step
+    off = (t - t.min()) % step
     if (off != pd.Timedelta(0)).any():
         raise SystemExit(f"'{time_col}' is not on a {interval} grid ({int((off != pd.Timedelta(0)).sum())} "
                          "stamps off it): check --interval, or resample the bars first")
-    grid = pd.date_range(t.iloc[0], t.iloc[-1], freq=step)
-    missing = len(grid) - len(t)
-    if missing:
-        print(f"note: {missing} missing {interval} bars between {grid[0]} and {grid[-1]}; filled with "
-              "NaN so forward returns stay h bars of time (returns across a gap are dropped)",
-              file=sys.stderr)
-        df = df.set_index(t).reindex(grid).rename_axis(time_col).drop(columns=time_col).reset_index()
-    return df
+    return pd.date_range(t.min(), t.max(), freq=step)
 
 
 def main(argv=None) -> int:
@@ -361,7 +409,11 @@ def main(argv=None) -> int:
     p.add_argument("--bucket-window", type=int, default=2000, help="trailing bars for bucket edges")
     p.add_argument("--kernel", choices=["uniform", "bartlett"], default="uniform",
                    help="HAC kernel: uniform (Hansen-Hodrick, default) or bartlett (Newey-West)")
-    p.add_argument("--asset-col", help="panel: asset column; gives cross-sectional rank IC per date")
+    p.add_argument("--calendar", choices=["auto", "24/7", "equity"], default="auto",
+                   help="24/7: a missing bar is a gap (NaN). equity: the file's dates are the trading "
+                        "calendar (nights and weekends are not gaps). auto (default): equity when the file "
+                        "has no weekend bar over two weeks or more")
+    p.add_argument("--asset-col", help="panel: asset column; gives cross-sectional IC per date")
     p.add_argument("--json", help="write results as JSON here")
     args = p.parse_args(argv)
     if args.asset_col and args.source == "file" and args.input:
@@ -386,24 +438,44 @@ def main(argv=None) -> int:
         raise SystemExit("--horizons and --decay-lags must be >= 1 bar and --latency >= 0")
     need = list(args.signal) + ([args.ret_col] if args.ret_col else [])
     if args.asset_col:
-        need += [args.asset_col, args.time_col, args.price_col]
+        need += [args.asset_col, args.time_col]
     for col in need:
         if col not in df.columns:
             raise SystemExit(f"no column '{col}'; columns: {list(df.columns)[:20]}")
     if not args.ret_col and args.price_col not in df.columns:
         raise SystemExit(f"no price column '{args.price_col}': pass --price-col NAME, or --ret-col NAME "
                          f"for the return over each bar; columns: {list(df.columns)[:20]}")
-    if not args.asset_col and args.time_col in df.columns:
-        df = _regular_grid(df, args.time_col, args.interval)
+    grid, cal, missing = None, "rows", 0
+    if args.time_col in df.columns:
+        t = pd.to_datetime(df[args.time_col], utc=True)
+        cal = _calendar(t, args.interval, args.calendar)
+        if cal == "24/7":
+            grid = _regular_grid(t, args.time_col, args.interval)
+            missing = len(grid) - t.nunique()
+            if missing:
+                hint = (" If the market closes (nights, weekends, holidays), pass --calendar equity."
+                        if missing > 0.05 * len(grid) else "")
+                print(f"note: {missing} missing {args.interval} bars between {grid[0]} and {grid[-1]}; "
+                      "left empty (NaN) so forward returns stay h bars of time (returns across a gap are "
+                      f"dropped).{hint}", file=sys.stderr)
+            if not args.asset_col and missing:
+                df = df.set_index(t).reindex(grid).rename_axis(args.time_col) \
+                    .drop(columns=args.time_col).reset_index()
+        elif args.calendar == "auto":
+            print(f"note: calendar equity ({'calendar months' if args.interval == '1mo' else 'no weekend bars'}): "
+                  "the file's dates are the bars, so h bars ahead is h rows and a night or weekend is not a "
+                  "gap. Pass --calendar 24/7 to treat every missing bar as a gap", file=sys.stderr)
     results = []
     for sig in args.signal:
         if args.asset_col:
             res = evaluate_panel(df, sig, args.asset_col, args.time_col, price_col=args.price_col,
-                                 horizons=hz, latency=args.latency, kernel=args.kernel)
+                                 ret_col=args.ret_col, horizons=hz, latency=args.latency,
+                                 kernel=args.kernel, grid=grid)
         else:
             res = evaluate(df, sig, price_col=args.price_col, ret_col=args.ret_col, horizons=hz,
                            latency=args.latency, decay_lags=args.decay_lags, quantiles=args.quantiles,
                            bucket_window=args.bucket_window, kernel=args.kernel)
+        res.update(calendar=cal, missing_bars=int(missing))
         results.append(res)
         print(markdown(res, args.interval, prov))
         print()

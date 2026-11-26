@@ -9,6 +9,7 @@
   predicts nothing after the bar closes;
 - network: the BTC 5m free-sample numbers quoted in SKILL.md.
 """
+import json
 import math
 
 import numpy as np
@@ -244,7 +245,7 @@ def test_panel_cli_loads_a_panel_file(tmp_path, capsys):
     df.to_csv(path, index=False)
     assert ic.main(["--input", str(path), "--signal", "sig", "--asset-col", "asset",
                     "--interval", "1d", "--horizons", "1,5"]) == 0
-    assert "Cross-sectional rank IC over 6 assets" in capsys.readouterr().out
+    assert "Cross-sectional IC per date over 6 assets" in capsys.readouterr().out
     pd.concat([df, df.iloc[:1]]).to_csv(path, index=False)
     with pytest.raises(SystemExit, match="duplicated"):
         ic.main(["--input", str(path), "--signal", "sig", "--asset-col", "asset", "--interval", "1d"])
@@ -270,3 +271,83 @@ def test_half_life_fit_skips_missing_lags_and_flags_extrapolation():
     assert r["half_life_bars"] == pytest.approx(2.0, rel=1e-6) and r["note"] == ""
     slow = ic.fit_half_life(k, 0.05 * 0.5 ** ((k - 1) / 50.0), np.full(8, 5.0))
     assert slow["half_life_bars"] > 8 and "beyond" in slow["note"]
+
+
+def _panel(dates=300, assets=40, seed=0):
+    """ret over day t = 0.01 * signal of day t-1 + noise: the signal predicts the next day only."""
+    rng = np.random.default_rng(seed)
+    t = pd.date_range("2026-01-01", periods=dates, freq="1D", tz="UTC")
+    sig = rng.standard_normal((dates, assets))
+    ret = np.zeros((dates, assets))
+    ret[1:] = 0.01 * sig[:-1] + 0.01 * rng.standard_normal((dates - 1, assets))
+    px = 100 * np.cumprod(1 + ret, axis=0)
+    return pd.DataFrame({"time": np.repeat(t, assets), "asset": np.tile([f"A{i}" for i in range(assets)], dates),
+                         "sig": sig.ravel(), "close": px.ravel()})
+
+
+def test_panel_forward_returns_never_span_a_missing_asset_row():
+    """Per-asset shift(-h) counted rows: with 30% of (asset, date) rows missing, a "1-day" return
+    often spanned 2+ days and the planted rank IC fell from 0.68 to 0.59."""
+    full = _panel()
+    gappy = full[np.random.default_rng(1).random(len(full)) >= 0.3]
+    res = ic.evaluate_panel(gappy, "sig", "asset", horizons=(1,))
+    # independent: a dates x assets table, the next date's price, scipy's spearmanr per date
+    from scipy import stats
+    w = gappy.pivot(index="time", columns="asset", values="close")
+    s = gappy.pivot(index="time", columns="asset", values="sig")
+    f = w.shift(-1) / w - 1
+    want = []
+    for d in s.index:
+        ok = s.loc[d].notna() & f.loc[d].notna()
+        if ok.sum() >= 3:
+            want.append(stats.spearmanr(s.loc[d][ok], f.loc[d][ok])[0])
+    r1 = res["predictive"][0]
+    full_ic = ic.evaluate_panel(full, "sig", "asset", horizons=(1,))["predictive"][0]["rank_ic"]
+    print(f"\npanel, 30% of rows missing: rank IC {r1['rank_ic']:.4f} (independent {np.mean(want):.4f}); "
+          f"full panel {full_ic:.4f}")
+    assert r1["dates"] == len(want) and r1["rank_ic"] == pytest.approx(np.mean(want), abs=1e-12)
+    assert abs(r1["rank_ic"] - full_ic) < 0.02
+    assert (round(r1["rank_ic"], 3), round(full_ic, 3)) == (0.667, 0.682)  # quoted in SKILL.md
+
+
+def test_panel_spearman_matches_scipy_with_ties_and_nans():
+    rng = np.random.default_rng(5)
+    a = pd.DataFrame(rng.integers(0, 4, (50, 12)).astype(float))      # many ties
+    b = pd.DataFrame(rng.standard_normal((50, 12)))
+    a[a == 3] = np.nan
+    from scipy import stats
+    got = ic._row_corr(a, b, rank=True)
+    for i in range(50):
+        ok = a.iloc[i].notna() & b.iloc[i].notna()
+        want = stats.spearmanr(a.iloc[i][ok], b.iloc[i][ok])[0] if ok.sum() >= 3 else np.nan
+        assert (np.isnan(got.iloc[i]) and np.isnan(want)) or got.iloc[i] == pytest.approx(want, abs=1e-12)
+
+
+def test_equity_calendar_keeps_monday_returns_and_counts_trading_days(tmp_path, capsys):
+    """Business-day bars on a 24/7 grid: every Friday->Monday return was dropped (20% of h = 1)
+    and "5 bars" meant 5 calendar days. auto now reads a file with no weekend bar as equity."""
+    rng = np.random.default_rng(1)
+    t = pd.bdate_range("2024-01-01", periods=500, tz="UTC")
+    sig = rng.standard_normal(500)
+    close = 100 * np.cumprod(1 + np.r_[0, 0.002 * sig[:-1] + 0.01 * rng.standard_normal(499)])
+    path = tmp_path / "eq.csv"
+    pd.DataFrame({"time": t, "close": close, "sig": sig}).to_csv(path, index=False)
+    out = {}
+    for cal in ("auto", "24/7"):
+        ic.main(["--input", str(path), "--signal", "sig", "--interval", "1d", "--horizons", "1,5",
+                 "--calendar", cal, "--json", str(tmp_path / "r.json")])
+        out[cal] = json.loads((tmp_path / "r.json").read_text())[0]
+    err = capsys.readouterr().err
+    assert out["auto"]["calendar"] == "equity" and out["24/7"]["calendar"] == "24/7"
+    assert [r["n"] for r in out["auto"]["predictive"]] == [499, 495]
+    assert out["24/7"]["predictive"][0]["n"] == 499 - 99 and "--calendar equity" in err  # 99 Fri->Mon
+    f5 = close[5:] / close[:-5] - 1
+    assert out["auto"]["predictive"][1]["ic"] == pytest.approx(np.corrcoef(sig[:-5], f5)[0, 1], abs=1e-12)
+
+
+def test_bonferroni_bar_for_the_horizons_tried():
+    from scipy import stats
+    assert ic.bonferroni_t(1) == pytest.approx(1.959963984540054)
+    assert ic.bonferroni_t(6) == pytest.approx(stats.norm.isf(0.05 / 12)) and round(ic.bonferroni_t(6), 2) == 2.64
+    res = ic.evaluate(_bars(), "sig", horizons=(1, 3, 6, 12, 24, 48), decay_lags=3)
+    assert "|t| > 2.64 (Bonferroni)" in ic.markdown(res, "5m", "test")

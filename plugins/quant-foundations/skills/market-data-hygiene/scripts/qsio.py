@@ -22,15 +22,17 @@ Two facts about bar data that the skills depend on:
 from __future__ import annotations
 
 import os
+import re
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 __all__ = [
-    "FREE_SAMPLES", "INTERVAL_SECONDS", "periods_per_year", "interval_timedelta",
-    "load_table", "to_utc", "fetch_aperiodic", "add_known_at", "add_source_args", "load_from_args",
+    "FREE_SAMPLES", "INTERVAL_SECONDS", "periods_per_year", "interval_timedelta", "bar_close",
+    "load_table", "read_raw", "to_utc", "fetch_aperiodic", "add_known_at", "add_source_args", "load_from_args",
 ]
 
 # The free, no-key slices, as Aperiodic publishes them (aperiodic.io/llms.txt). Every metrics
@@ -68,6 +70,9 @@ def periods_per_year(interval: str | float, calendar: str = "24/7") -> float:
     """
     if calendar not in ("24/7", "equity"):
         raise ValueError("calendar must be '24/7' or 'equity'")
+    if not isinstance(interval, str):  # seconds, e.g. a median bar spacing: weeks and months by name
+        days = float(interval) / 86400
+        interval = "1w" if 6 <= days <= 8 else "1mo" if 28 <= days <= 31 else float(interval)
     if isinstance(interval, str) and interval in _FIXED_PER_YEAR:
         return _FIXED_PER_YEAR[interval]
     sec = interval_timedelta(interval).total_seconds() if isinstance(interval, str) else float(interval)
@@ -87,8 +92,46 @@ def _to_float64(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-# Epoch integers by magnitude, for timestamps after 1973: seconds ~1.7e9, ms ~1.7e12, us ~1.7e15.
+# Epoch numbers by magnitude, for times from 1973-03 on: seconds ~1.7e9, ms ~1.7e12, us ~1.7e15,
+# ns ~1.7e18. Calendar integers (20250501, 20250501093000) sit where no real epoch does: 1970 in
+# seconds, the year 2611 in ms.
 _EPOCH_UNITS = ((1e11, "s"), (1e14, "ms"), (1e17, "us"))
+_CALENDAR_INTS = ((19000101, 21001231, "%Y%m%d"), (19000101000000, 21001231235959, "%Y%m%d%H%M%S"))
+
+
+def _numeric_to_utc(values: pd.Series, name: str) -> pd.Series:
+    v = values.dropna()
+    a = v.abs().astype("float64")
+    integral = v.dtype.kind in "iu" or (v.dtype.kind == "f" and bool((v == v.round()).all()))
+    for lo, hi, fmt in _CALENDAR_INTS:
+        if integral and len(v) and v.min() >= lo and v.max() <= hi:
+            t = pd.to_datetime(values.astype("Int64").astype("string"), format=fmt, utc=True, errors="coerce")
+            if t.notna().sum() == len(v):
+                print(f"Note: '{name}' holds calendar integers; read them as {fmt} in UTC "
+                      f"(first {t.iloc[0]}).", file=sys.stderr)
+                t.attrs["parsed_as"] = fmt
+                return t
+    if len(v) and (a == 0).any() and (a > 0).any():
+        raise ValueError(f"'{name}': {int((a == 0).sum())} zero epoch value(s) among real times: a "
+                         "placeholder for a missing time? Drop or fix those rows")
+    if len(v) and a.max() < 1e8:
+        raise ValueError(f"'{name}' holds numbers up to {a.max():g}: as epoch seconds they all fall "
+                         "before 1973-03-03, so they are not market timestamps (an index? Excel "
+                         "serial dates? a YYYYMMDD with an impossible date?). Pass real times")
+    names = [u for _, u in _EPOCH_UNITS] + ["ns"]
+    code = np.searchsorted([lim for lim, _ in _EPOCH_UNITS], a.to_numpy(), side="right")
+    if len(code) and code.min() != code.max():
+        counts = ", ".join(f"{n} as {names[c]}" for c, n in zip(*np.unique(code, return_counts=True)))
+        raise ValueError(f"'{name}' mixes epoch units by magnitude ({counts}). Binance spot archives "
+                         "switched from ms to us on 2025-01-01; convert every row to one unit first")
+    unit = names[int(code[0])] if len(code) else "s"
+    t = pd.to_datetime(values, unit=unit, utc=True)
+    if values.dtype.kind == "f":  # float64 keeps ~16 digits: below a microsecond is rounding noise
+        t = t.dt.round("us")
+    print(f"Note: '{name}' holds epoch numbers; read them as {unit} since 1970-01-01 UTC "
+          f"(first {t.iloc[0] if len(t) else 'n/a'}).", file=sys.stderr)
+    t.attrs["parsed_as"] = unit
+    return t
 
 
 def to_utc(values: pd.Series, name: str = "time") -> pd.Series:
@@ -96,20 +139,26 @@ def to_utc(values: pd.Series, name: str = "time") -> pd.Series:
 
     Integer or float epochs get their unit from their magnitude (s, ms, us or ns), because
     `pd.to_datetime` reads every number as nanoseconds: Binance's millisecond `T` would land in
-    January 1970. A row that does not parse is an error, not a silent NaT."""
+    January 1970. Integers like 20250501 (or 20250501093000) are calendar dates, not epochs. A
+    column that mixes units, holds zero placeholders or numbers too small to be a timestamp is an
+    error, and so is a row that does not parse: never a silent NaT or 1970."""
     if pd.api.types.is_bool_dtype(values):
         raise ValueError(f"'{name}' is boolean, not a time")
+    if not pd.api.types.is_numeric_dtype(values) and not pd.api.types.is_datetime64_any_dtype(values):
+        s = values.dropna()
+        digits = r"\s*-?\d+(\.\d*)?\s*"
+        if len(s) and re.fullmatch(digits, str(s.iloc[0])) and s.astype(str).str.fullmatch(digits).all():
+            values = pd.to_numeric(values)  # epochs (or YYYYMMDD) saved as text
     if pd.api.types.is_numeric_dtype(values):
-        mag = float(values.abs().max()) if values.notna().any() else 0.0
-        unit = next((u for lim, u in _EPOCH_UNITS if mag < lim), "ns")
-        t = pd.to_datetime(values, unit=unit, utc=True)
-        print(f"Note: '{name}' holds epoch numbers; read them as {unit} since 1970-01-01 UTC "
-              f"(first {t.iloc[0] if len(t) else 'n/a'}).", file=sys.stderr)
+        t = _numeric_to_utc(values, name)
     else:
         try:
             t = pd.to_datetime(values, utc=True)
-        except (ValueError, TypeError) as exc:
-            raise ValueError(f"'{name}' does not parse as a time: {exc}") from exc
+        except (ValueError, TypeError):
+            try:  # ISO 8601 with a varying shape, e.g. "...:00Z" next to "...:00.5Z"
+                t = pd.to_datetime(values, utc=True, format="ISO8601")
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"'{name}' does not parse as a time: {exc}") from exc
     bad = int(t.isna().sum())
     if bad:
         first = int(t.isna().to_numpy().argmax())
@@ -123,6 +172,23 @@ _CSV = {".csv", ".txt"}
 _COMPRESSED = {".gz", ".bz2", ".zip", ".xz", ".zst"}
 
 
+def read_raw(path: str | Path) -> pd.DataFrame:
+    """Read a Parquet or CSV (also .pq, .csv.gz, .tsv) as it is: no parsing, sorting or checks.
+    For a QA tool that must report an unsorted or duplicated file rather than refuse it."""
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(f"{path} does not exist")
+    suffixes = [x.lower() for x in path.suffixes]
+    inner = suffixes[-2] if len(suffixes) > 1 and suffixes[-1] in _COMPRESSED else (suffixes or [""])[-1]
+    if inner in _PARQUET:
+        return pd.read_parquet(path)
+    if inner in _CSV:
+        return pd.read_csv(path)
+    if inner == ".tsv":
+        return pd.read_csv(path, sep="\t")
+    raise ValueError(f"{path}: expected .parquet or .csv (or .csv.gz, .tsv)")
+
+
 def load_table(path: str | Path, time_col: str = "time",
                keys: tuple[str, ...] | list[str] = ()) -> pd.DataFrame:
     """Read your own Parquet or CSV (also .csv.gz and .tsv). Parses `time_col` to UTC (epoch
@@ -133,18 +199,7 @@ def load_table(path: str | Path, time_col: str = "time",
     row, e.g. ("asset",). Those present in the file make time sorted and unique per key instead
     of over the whole table."""
     path = Path(path)
-    if not path.exists():
-        raise FileNotFoundError(f"{path} does not exist")
-    suffixes = [x.lower() for x in path.suffixes]
-    inner = suffixes[-2] if len(suffixes) > 1 and suffixes[-1] in _COMPRESSED else (suffixes or [""])[-1]
-    if inner in _PARQUET:
-        df = pd.read_parquet(path)
-    elif inner in _CSV:
-        df = pd.read_csv(path)
-    elif inner == ".tsv":
-        df = pd.read_csv(path, sep="\t")
-    else:
-        raise ValueError(f"{path}: expected .parquet or .csv (or .csv.gz, .tsv)")
+    df = read_raw(path)
     if time_col not in df.columns and time_col in (df.index.names or []):
         df = df.reset_index()
     if time_col in df.columns:
@@ -172,18 +227,28 @@ def load_table(path: str | Path, time_col: str = "time",
     return _to_float64(df)
 
 
+def bar_close(open_time: pd.Series, interval: str) -> pd.Series:
+    """When a left-labelled bar closes: open + interval. A "1mo" bar closes at the next month's
+    first instant, not 30.4 days later (which is before the end of a 31-day month)."""
+    t = pd.to_datetime(open_time, utc=True)
+    if interval == "1mo":
+        return t + pd.DateOffset(months=1)
+    return t + interval_timedelta(interval)
+
+
 def add_known_at(df: pd.DataFrame, interval: str, time_col: str = "time",
                  label: str = "left") -> pd.DataFrame:
     """Add `known_at`: the first moment a bar's values could have been seen.
 
     label="left" (Aperiodic, Binance klines, most vendors): time is the bar's open, so
-    known_at = time + interval. label="right": time is already the close.
+    known_at = time + interval (`bar_close`). label="right": time is already the close.
     """
     if label not in ("left", "right"):
         raise ValueError("label must be 'left' (time is the bar's open) or 'right' (its close)")
+    interval_timedelta(interval)  # a message naming the valid intervals
     out = df.copy()
     t = pd.to_datetime(out[time_col], utc=True)
-    out["known_at"] = t + interval_timedelta(interval) if label == "left" else t
+    out["known_at"] = bar_close(t, interval) if label == "left" else t
     return out
 
 

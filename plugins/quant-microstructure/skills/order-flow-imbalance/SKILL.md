@@ -34,7 +34,8 @@ same-bar R^2 a prediction. Run `scripts/ofi.py`; do not re-derive the signing or
   spans a gap.
 
 Use your own data: pass `--input trades.parquet` (or `quotes.parquet`, or bars) with the columns
-above; `--time-col` names the time column (integer epochs in s, ms, us or ns are detected). Or try
+above; `--time-col` names the time column (integer epochs in s, ms, us or ns are detected; a file
+that mixes units is refused: Binance spot archives switched from ms to us on 2025-01-01). Or try
 it on Aperiodic's free sample (no key, no signup; this repository is published by Aperiodic):
 `python3 scripts/ofi.py bars --source aperiodic --sample btc-5m` reads the `flow` and `ohlcv`
 datasets for the Binance BTC-USDT perpetual, 5m bars, May 2025. In Aperiodic `flow`,
@@ -69,11 +70,13 @@ their sum equals `ohlcv.volume_notional` to 8.9e-08 on that sample.
 5. **Read the predictive rows, not the contemporaneous one.** A bar's flow is known at its close
    (`time + interval`); the predictive return starts at close + `--latency` and runs h bars.
    With bar data the latency is rounded up to whole bars. Use the timestamp you would actually
-   trade on (receipt time, `ts_recv`, where you have it).
+   trade on (receipt time, `ts_recv`, where you have it). Horizons of h > 1 bars overlap, so their
+   t-stats use Hansen-Hodrick errors (uniform weights, h-1 lags), as in `signal-evaluation`.
 6. **Normalise with the past only.** OFI is divided by the mean depth of the previous
    `--depth-window` bars and trade flow by their mean volume (`ofi_norm`, `net_norm`); the bar's
    own depth or volume is never in its denominator except in `imbalance = net / total`, which is
-   known at the bar close.
+   known at the bar close. This departs from CKS, who relate impact to the same window's average
+   depth: fine for explaining a window, a look-ahead in a predictive feature.
 7. **Hand the predictive feature to `signal-evaluation`** for out-of-sample IC, decay and HAC
    errors before any P&L is computed.
 

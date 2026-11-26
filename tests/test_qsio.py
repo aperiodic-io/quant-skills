@@ -107,3 +107,59 @@ def test_a_long_table_is_checked_per_key(tmp_path):
     f.write_text("time,asset,ret\n2025-05-02,A,0.1\n2025-05-01,A,0.2\n")
     with pytest.raises(ValueError, match="within each asset"):
         qsio.load_table(f, keys=("asset",))
+
+
+# ----------------------------------------------------------------------------- regressions
+@pytest.mark.parametrize("raw, first", [
+    ([20250501, 20250502], T0),                                           # YYYYMMDD, not 1970-08-23
+    ([20250501000000, 20250501000500], T0),                               # YYYYMMDDHHMMSS, not 2611
+    (["20250501", "20250502"], T0),                                       # the same, saved as text
+    (["1746057600000", "1746057600300"], T0),                             # ms epochs saved as text
+    ([1746057600.123, 1746057600.5], T0 + pd.Timedelta("123ms")),         # float s: no sub-us noise
+    (["2025-05-01T00:00:00Z", "2025-05-01T00:00:00.5Z"], T0),             # ISO 8601, varying shape
+])
+def test_calendar_integers_text_epochs_and_float_noise(raw, first):
+    t = qsio.to_utc(pd.Series(raw), "time")
+    assert t.iloc[0] == first
+
+
+@pytest.mark.parametrize("raw, msg", [
+    ([1735689599000, 1735689600000000], "mixes epoch units"),       # Binance spot: ms until 2024, us from 2025
+    ([1746057600000, 1746057600000, 9e18], "mixes epoch units"),   # one garbage value read all as ns
+    ([0, 1746057600000], "zero epoch"),                           # a 0 placeholder read as 1970-01-01
+    ([45778.0, 45779.0], "before 1973"),                          # Excel serial dates
+    ([20250231, 20250301], "before 1973"),                        # an impossible YYYYMMDD
+])
+def test_epoch_columns_that_would_parse_silently_wrong_are_errors(raw, msg):
+    with pytest.raises(ValueError, match=msg):
+        qsio.to_utc(pd.Series(raw), "time")
+
+
+def test_monthly_bars_are_known_at_the_next_month_not_30_days_later():
+    """1mo = 30.44 days: January's bar was 'known' on Jan 31 10:29, before the month had ended."""
+    df = pd.DataFrame({"time": pd.to_datetime(["2025-01-01", "2025-02-01"], utc=True)})
+    k = qsio.add_known_at(df, "1mo")["known_at"]
+    assert list(k) == list(pd.to_datetime(["2025-02-01", "2025-03-01"], utc=True))
+    assert qsio.bar_close(df["time"], "1h").iloc[0] == pd.Timestamp("2025-01-01 01:00", tz="UTC")
+    with pytest.raises(ValueError, match="unknown interval"):
+        qsio.add_known_at(df, "2h")
+
+
+def test_periods_per_year_from_seconds_matches_the_named_interval():
+    """A median spacing of 7 days on the equity calendar was 252 / 7 = 36 a year, not 52."""
+    for cal in ("24/7", "equity"):
+        assert qsio.periods_per_year(7 * 86400, cal) == qsio.periods_per_year("1w", cal) == 52
+        assert qsio.periods_per_year(31 * 86400, cal) == qsio.periods_per_year("1mo", cal) == 12
+    assert qsio.periods_per_year(86400, "equity") == 252 and qsio.periods_per_year(3600) == 8760
+
+
+def test_read_raw_keeps_an_unsorted_file_as_it_is(tmp_path):
+    """check_data and asof_join read .pq and .tsv too (they used pd.read_csv on anything not .parquet)."""
+    frame = pd.DataFrame({"time": ["2025-05-01 00:05", "2025-05-01 00:00"], "x": [1.0, 2.0]})
+    pq, tsv = tmp_path / "t.pq", tmp_path / "t.tsv"
+    frame.to_parquet(pq)
+    frame.to_csv(tsv, index=False, sep="\t")
+    for f in (pq, tsv):
+        assert qsio.read_raw(f)["time"].tolist() == frame["time"].tolist()
+    with pytest.raises(FileNotFoundError):
+        qsio.read_raw(tmp_path / "missing.csv")

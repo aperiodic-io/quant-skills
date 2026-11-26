@@ -55,9 +55,7 @@ def resample_bars(df: pd.DataFrame, src: str, dst: str, *, time_col: str = "time
         else:
             raise ValueError(f"no rule for column '{c}': say how to aggregate it with --last (snapshots: "
                              f"mark, index, funding, open interest), --sum (flows, counts) or --mean")
-    t = pd.to_datetime(df[time_col], utc=True)
-    if t.isna().any():
-        raise ValueError(f"{int(t.isna().sum())} rows have no '{time_col}'; drop or fix them first")
+    t = qsio.to_utc(df[time_col], time_col)  # epochs by magnitude; an empty time is an error
     dup = int(t.duplicated().sum())
     if dup:
         raise ValueError(f"{dup} duplicated '{time_col}' values: de-duplicate deliberately first "
