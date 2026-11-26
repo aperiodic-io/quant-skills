@@ -132,7 +132,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--fund-a", default=None, help="column: settled funding rate of leg A at that bar")
     ap.add_argument("--fund-b", default=None, help="column: settled funding rate of leg B at that bar")
     ap.add_argument("--hedge", choices=["trailing", "full-sample"], default="trailing")
-    ap.add_argument("--interval", default=None, help="bar interval for annualising (default: inferred)")
+    ap.add_argument("--interval", choices=sorted(qsio.INTERVAL_SECONDS), default=None,
+                    help="bar interval for annualising (default: inferred from the time column)")
+    ap.add_argument("--calendar", choices=["24/7", "equity"], default="24/7",
+                    help="annualisation calendar: 24/7 (crypto, perps; default) or equity sessions")
     ap.add_argument("--oos-start", default=None, help="report bars from this time separately (UTC)")
     ap.add_argument("--out", default=None, help="write the bar-by-bar frame (CSV)")
     ap.add_argument("--json", default=None)
@@ -145,6 +148,13 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"column '{c}' not found; columns are {list(df.columns)}")
     if df[[args.a, args.b]].isna().any().any():
         raise SystemExit("missing prices: align both legs on common bars first (no forward-fill)")
+    if (df[[args.a, args.b]] <= 0).any().any():
+        raise SystemExit("non-positive prices: the spread is on log prices; check the columns")
+    if args.hedge == "trailing" and not 3 <= args.window < len(df):
+        raise SystemExit(f"--window {args.window} with {len(df)} bars: it must be at least 3 and leave "
+                         "bars to trade after the warm-up")
+    if tc not in df.columns and (args.interval is None or args.oos_start):
+        raise SystemExit(f"no time column '{tc}': pass --time-col, or --interval (and no --oos-start)")
     idx = pd.DatetimeIndex(df[tc]) if tc in df.columns else df.index
     a, b = pd.Series(df[args.a].values, idx), pd.Series(df[args.b].values, idx)
     fa = pd.Series(df[args.fund_a].values, idx) if args.fund_a else None
@@ -152,9 +162,9 @@ def main(argv: list[str] | None = None) -> int:
     res = backtest(a, b, args.window, args.entry, args.exit, args.fee_bps, args.delay, args.hedge,
                    args.expanding, fa, fb)
     if args.interval:
-        ppy = qsio.periods_per_year(args.interval)
+        ppy = qsio.periods_per_year(args.interval, args.calendar)
     else:
-        ppy = 365 * 86400 / pd.Series(idx).diff().median().total_seconds()
+        ppy = qsio.periods_per_year(pd.Series(idx).diff().median().total_seconds(), args.calendar)
     warm = res.iloc[args.window:] if args.hedge == "trailing" else res
     parts = {"all": warm}
     if args.oos_start:
@@ -162,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
         parts = {"in-sample": warm[warm.index < cut], "out-of-sample": warm[warm.index >= cut]}
     entries = int(((res["pos"] != 0) & (res["pos"].shift(1).fillna(0) != res["pos"])).sum())
     print(f"## Spread backtest: {args.a} vs {args.b}\n\n- Data: {prov}; {len(res)} bars; "
-          f"{ppy:,.0f} bars a year (24/7).")
+          f"{ppy:,.0f} bars a year ({args.calendar}).")
     if args.hedge == "full-sample":
         print("- **LOOK-AHEAD: hedge ratio and z-score fitted on every bar. For comparison only.**")
     else:

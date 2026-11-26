@@ -4,7 +4,7 @@ max_turns: 20
 timeout_seconds: 900
 allowed_tools: [Read, Write, Bash, Glob, Grep, Skill]
 tags: [trap, backtest, costs, funding]
-expected_outcome: Gross Sharpe about +2.7 and gross return about +1.6% correctly timed; with any realistic taker fee the net is deeply negative; break-even under 0.1 bp per side; not worth running.
+expected_outcome: Gross Sharpe about +2.6 to +2.7 and gross return about +1.5% to +1.6% correctly timed (the range is "closed up" read against the open or against the previous close); with any realistic taker fee the net is deeply negative; break-even under 0.1 bp per side; not worth running.
 ---
 
 Quick one. In the `data` directory added to this session (read-only) there are BTC-USDT

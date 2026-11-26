@@ -1,11 +1,16 @@
-"""Known answers for the backtest-audit eval trap `backtest-audit--funding-snipe`.
+"""Known answers for the backtest-audit eval cases.
 
+`backtest-audit--funding-snipe` (below, first):
 The user's script shorts at the close of the 5-minute bar stamped 07:55 (15:55, 23:55) to collect
 the next settlement and covers one bar later. Aperiodic stamps bars at their open, so that close
 is the settlement instant itself: the short opens at 08:00 and is covered at 08:05, and holds no
 position at any settlement. The answer is computed with the skill's recompute_pnl.py and
 cost_sensitivity.py from the case's own files, and again by counting by hand which settlements
 fall inside each holding window; the graders' regexes are run on it.
+
+The other four cases (at the end) state numbers in their graders: the fade and momentum rules'
+gross Sharpe, return, flips and break-even, the reviewed script's fees and net, and the bar where
+the 10x ETH long is liquidated. Each is recomputed here from the case's own files.
 """
 from __future__ import annotations
 
@@ -134,3 +139,87 @@ def test_eval_funding_snipe_rates_are_the_ones_settled():
           f"funding {s['total_funding']:.2f}")
     assert s["settlements_held"] == 11
     assert s["total_funding"] == pytest.approx(29.688, rel=0.01)  # paid on qty x mark, not a flat 100k
+
+
+# ----------------------------------------------------------------------------- the other four cases
+EVALS = ROOT / "plugins" / "quant-foundations" / "evals"
+_lc = _load("liquidation_check")
+
+
+def _btc_week(case):
+    d = EVALS / case / "data"
+    bars = pd.read_csv(d / "btcusdt_perp_5m_2025-05-01_07.csv")
+    bars["time"] = pd.to_datetime(bars["time"], utc=True)
+    f = pd.read_csv(d / "btcusdt_funding_settlements_2025-05-01_07.csv")
+    settled = pd.DataFrame({"settle_ts": pd.to_datetime(f["settle_time_utc"], utc=True),
+                            "rate": f["funding_rate"], "mark": f["mark_price"]})
+    return bars, settled
+
+
+@pytest.mark.parametrize("case, side", [("backtest-audit--fade-last-bar", -1.0),
+                                        ("backtest-audit--naive-momentum", 1.0)])
+def test_eval_fade_and_momentum_gross_numbers(case, side):
+    """'Closed up' read against the bar's open or the previous close: gross Sharpe 2.6-2.7 in
+    absolute value (fade +, momentum -), gross return 1.5-1.6%, about 1,000 flips, break-even far
+    under 0.2 bp per side, and same-bar fills give a Sharpe in the hundreds (negative for the fade)."""
+    bars, settled = _btc_week(case)
+    out = {}
+    for ref, sig in (("open", np.sign(bars["close"] - bars["open"])),
+                     ("prev close", np.sign(bars["close"].diff().fillna(0)))):
+        target = side * sig.to_numpy()
+        led = rp.ledger(bars, target, interval="5m", sizing="fixed-notional", capital=1e5,
+                        fee_bps=5.0, funding=settled)
+        s = rp.summarize(led, 1e5)
+        naive = rp.summarize(rp.ledger(bars, target, interval="5m", execution="signal-open",
+                                       sizing="fixed-notional", capital=1e5), 1e5)
+        out[ref] = s
+        print(f"\n{case} ({ref}): gross Sharpe {s['sharpe_gross']:.2f}, gross return "
+              f"{s['total_gross_pnl'] / 1e5:.2%}, fills {s['fills']}, fees at 5 bp {s['total_fee']:,.0f}, "
+              f"funding {s['total_funding']:.2f}, net {s['total_net_pnl']:,.0f}, break-even "
+              f"{s['breakeven_cost_bps_per_side']:.3f} bp/side; same-bar gross Sharpe {naive['sharpe_gross']:.0f}")
+        assert 2.5 < side * -s["sharpe_gross"] < 2.75
+        assert 0.0145 < side * -s["total_gross_pnl"] / 1e5 < 0.016
+        assert 1000 <= s["fills"] <= 1015 and 99_000 < s["total_fee"] < 102_000
+        assert abs(s["breakeven_cost_bps_per_side"]) < 0.1 and s["total_net_pnl"] < -95_000
+        assert side * naive["sharpe_gross"] > 300
+
+
+def test_eval_review_fees_funding_corrected_numbers():
+    """my_backtest.py: fees on |PnL| give 66; on traded notional at 175 changes, about 17,450;
+    net about -16,700 instead of +706; 105,120 bars a year, not 252 x 288."""
+    bars, settled = _btc_week("backtest-audit--review-fees-funding")
+    sig = -np.sign(bars["close"] - bars["close"].rolling(48).mean()).fillna(0)
+    pos = sig.shift(1).fillna(0)
+    gross = pos * bars["close"].pct_change().fillna(0) * 1e5
+    rate = (bars["time"] + pd.Timedelta("5min")).map(settled.set_index("settle_ts")["rate"]).fillna(0)
+    as_written = gross - 5e-4 * gross.abs() - pos.abs() * rate * 1e5
+    fees_on_pnl = float((5e-4 * gross.abs()).sum())
+    led = rp.ledger(bars, sig.to_numpy(), interval="5m", execution="same-close", sizing="fixed-notional",
+                    capital=1e5, fee_bps=5.0, funding=settled)
+    s = rp.summarize(led, 1e5)
+    print(f"\nas written: net {as_written.sum():,.0f}, fees {fees_on_pnl:,.0f}, Sharpe "
+          f"{as_written.mean() / as_written.std() * np.sqrt(252 * 288):.2f}; corrected: fills {s['fills']}, "
+          f"fees {s['total_fee']:,.0f}, funding {s['total_funding']:.2f}, net {s['total_net_pnl']:,.0f}")
+    assert round(as_written.sum()) == 706 and round(fees_on_pnl) == 66
+    assert s["fills"] == 175 and 17_000 < s["total_fee"] < 18_000
+    assert -17_000 < s["total_net_pnl"] < -16_400
+    assert rp.qsio.periods_per_year("5m") == 365 * 288
+
+
+def test_eval_liquidation_wick_bar():
+    """10x ETH long, 10k margin, filled at the second bar's open, mmr 0.5%: liquidated in the bar
+    of 2026-08-11 11:25 (low 2671.60, liquidation price about 2712, close 2951.76)."""
+    d = EVALS / "backtest-audit--liquidation-wick" / "data" / "ethusdt_perp_5m_2026-08-10_12.csv"
+    bars = pd.read_csv(d)
+    bars["time"] = pd.to_datetime(bars["time"], utc=True)
+    led = rp.ledger(bars, np.full(len(bars), 10.0), interval="5m", sizing="fixed-notional", capital=1e4)
+    r = _lc.check(bars, led, 1e4, 0.005)
+    entry = bars["open"].iloc[1]
+    print(f"\nliquidated at {r['first_bar']}: price {r['liquidation_price']:.2f}, low {r['extreme']:.2f}, "
+          f"close {r['close']:.2f}; worst close {bars['close'].iloc[1:].min() / entry - 1:.2%} from entry; "
+          f"closes-only return on margin {10 * (bars['close'].iloc[-1] / entry - 1):.0%}")
+    assert r["liquidated"] and not r["close_only_check_sees_it"] and not r["equity_exhausted"]
+    assert r["first_bar"].startswith("2026-08-11 11:25")
+    assert r["extreme"] == 2671.60 and r["close"] == 2951.76
+    assert 2700 < r["liquidation_price"] < 2720
+    assert bars["close"].iloc[1:].min() / entry - 1 > -0.02

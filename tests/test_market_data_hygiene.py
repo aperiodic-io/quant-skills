@@ -321,3 +321,77 @@ def test_eval_qa_file_counts():
                       kind="bars", interval="5m"))
     assert (r["duplicates"]["count"], r["gaps"]["count"], r["ohlc"]["count"]) == (3, 6, 2)
     assert r["timezone"]["status"] == "warn" and "2025-05-05 04:00" in r["gaps"]["detail"]
+
+
+# ---------------------------------------------------------------- regressions
+
+def test_known_at_refuses_a_bar_open_read_as_an_event_time(tmp_path):
+    """Without --right-interval a bar table's `time` (its OPEN) was taken as when it was known."""
+    fund = hourly_funding()
+    with pytest.raises(ValueError, match="bar OPEN"):
+        aj.known_at(fund)
+    assert (aj.known_at(fund, time_col="time") == fund["time"]).all()  # explicit is allowed
+    bars = clean_bars(n=24)
+    bars.to_csv(tmp_path / "b.csv", index=False)
+    fund.to_csv(tmp_path / "f.csv", index=False)
+    with pytest.raises(SystemExit, match="bar OPEN"):
+        aj.main(["--left", str(tmp_path / "b.csv"), "--left-interval", "5m",
+                 "--right", str(tmp_path / "f.csv"), "--out", str(tmp_path / "o.csv")])
+
+
+def test_epoch_numbers_are_read_by_magnitude_not_as_nanoseconds():
+    ms = pd.Series(pd.date_range("2025-05-01", periods=5, freq="1h", tz="UTC").as_unit("ms").asi8)
+    assert aj.known_at(pd.DataFrame({"time": ms}), "1h").iloc[0] == pd.Timestamp("2025-05-01 01:00", tz="UTC")
+    sec = (ms // 1000).astype(float)  # a float epoch, as a CSV with a NaN would hold it
+    t, st, detail = cd.parse_time(sec)
+    assert t.iloc[0] == pd.Timestamp("2025-05-01", tz="UTC") and st == "warn" and "read as s" in detail
+
+
+def test_bar_duplicates_fail_without_interval_and_trade_ids_are_per_symbol():
+    df = pd.concat([clean_bars(n=100), clean_bars(n=100).iloc[[5]]]).sort_values("time", kind="stable")
+    assert rows(cd.check(df, kind="bars"))["duplicates"]["status"] == "fail"
+    tr = planted_trades("binance-futures").drop_duplicates("trade_id")
+    two = pd.concat([tr.assign(symbol="BTCUSDT"), tr.assign(symbol="ETHUSDT")]).sort_values("ts_event", kind="stable")
+    assert rows(cd.check(two, kind="trades"))["duplicates"]["count"] == 0
+
+
+def test_reference_label_tolerates_float32_closes_and_monthly_bars_have_no_false_gaps():
+    df = clean_bars(n=300)
+    ref = df[["time", "close"]].iloc[:50].copy()
+    df["close"] = df["close"].astype("float32")  # 96000.1 reads back as 96000.1015625
+    assert rows(cd.check(df, kind="bars", interval="5m", reference=ref))["bar_label"]["status"] == "pass"
+    months = pd.DataFrame({"time": pd.date_range("2015-01-01", periods=120, freq="MS", tz="UTC"), "x": 1.0})
+    assert rows(cd.check(months, kind="bars", interval="1mo"))["gaps"]["count"] == 0
+    assert rows(cd.check(months.drop(index=[50]), kind="bars", interval="1mo"))["gaps"]["count"] == 1
+    assert rows(cd.check(clean_bars(n=10).iloc[:0], kind="bars"))["schema"]["status"] == "fail"
+
+
+def test_resample_counts_nan_placeholder_bars_as_missing():
+    """A reindexed file has a NaN row for each missing bar: the bucket is still incomplete, and a
+    kept partial bucket's volume is the sum of what is there, an all-missing one NaN, never 0."""
+    one = clean_bars(n=60, freq="1min")
+    one.loc[7, ["open", "high", "low", "close", "volume"]] = np.nan
+    five, dropped = rb.resample_bars(one, "1m", "5m")
+    assert dropped == 1 and len(five) == 11 and pd.Timestamp("2025-05-01 00:05", tz="UTC") not in set(five["time"])
+    one.loc[5:9, ["open", "high", "low", "close", "volume"]] = np.nan
+    kept, _ = rb.resample_bars(one, "1m", "5m", keep_partial=True)
+    assert np.isnan(kept["volume"].iloc[1]) and kept["volume"].iloc[0] == pytest.approx(one.volume.iloc[:5].sum())
+
+
+def test_resample_calendar_months_vwap_and_bad_grids():
+    h = clean_bars(n=24 * 90, freq="1h", start="2025-01-01")
+    h["vwap"] = (h["high"] + h["low"]) / 2
+    m, dropped = rb.resample_bars(h, "1h", "1mo")
+    assert list(m["time"].dt.month) == [1, 2, 3] and dropped == 0
+    assert m["volume"].iloc[1] == pytest.approx(h["volume"].iloc[31 * 24:59 * 24].sum())  # February: 28 days
+    feb = h.iloc[31 * 24:59 * 24]
+    assert m["vwap"].iloc[1] == pytest.approx((feb.vwap * feb.volume).sum() / feb.volume.sum())
+    assert m["open"].iloc[1] == feb["open"].iloc[0] and m["close"].iloc[1] == feb["close"].iloc[-1]
+    _, dropped = rb.resample_bars(h.drop(index=[100]), "1h", "1mo")
+    assert dropped == 1
+    with pytest.raises(ValueError, match="not on the 1h grid"):
+        rb.resample_bars(h.assign(time=h["time"] + pd.Timedelta("1min")), "1h", "1d")
+    with pytest.raises(ValueError, match="duplicated"):
+        rb.resample_bars(pd.concat([h, h.iloc[:1]]), "1h", "1d")
+    with pytest.raises(ValueError, match="unknown interval"):
+        rb.resample_bars(h, "1h", "2h")

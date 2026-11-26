@@ -14,7 +14,8 @@ Conventions (say them in the report):
   A per-bar spread column is read from the last completed bar before the fill.
 - Funding (perps): at each settlement time s the position held in the bar that ends at s pays
   qty * mark(s) * rate(s); positive rate means longs pay shorts. Fills at the same instant
-  come after the settlement.
+  come after the settlement. A bar holding several settlements pays each at its own mark.
+- Compound sizing on an account whose equity is used up opens nothing.
 - Linear contracts: PnL in quote currency. `--inverse`: qty in contracts of `--contract-value`
   quote units, PnL, fees and funding in the base coin.
 
@@ -62,14 +63,22 @@ def settlements_from_bars(funding_bars: pd.DataFrame, interval: str, every_hours
 
 
 def _match_settlements(known_at: pd.Series, funding: pd.DataFrame, interval: str):
-    """Index of the bar that holds the position at each settlement: time < s <= known_at."""
+    """Index of the bar that holds the position at each settlement: time < s <= known_at.
+
+    Found by search, not by rounding to the bar grid, so weekly bars (whose grid is not the
+    epoch's) and bars with several settlements each are matched too; -1 marks a gap.
+    """
     s = pd.to_datetime(funding["settle_ts"], utc=True).dt.round("1s")
     step = pd.Timedelta(qsio.interval_timedelta(interval))
     ka = pd.to_datetime(known_at, utc=True)
     first, last = ka.iloc[0] - step, ka.iloc[-1]
     inside = (s > first) & (s <= last)
-    end = s[inside].dt.ceil(step)
-    pos = pd.Index(ka).get_indexer(end)
+    ka_ns = ka.to_numpy(dtype="datetime64[ns]")
+    s_ns = s[inside].to_numpy(dtype="datetime64[ns]")
+    pos = np.searchsorted(ka_ns, s_ns, side="left")           # first bar ending at or after s
+    pos = np.minimum(pos, len(ka_ns) - 1)
+    starts = ka_ns[pos] - step.to_timedelta64()
+    pos = np.where(starts < s_ns, pos, -1)                    # s must fall inside that bar
     return inside, pos
 
 
@@ -94,8 +103,14 @@ def ledger(bars: pd.DataFrame, target, *, interval: str, execution: str = "next-
         if col not in bars.columns:
             raise ValueError(f"bars need a '{col}' column (have {list(bars.columns)})")
     n = len(bars)
+    if n == 0:
+        raise ValueError("no bars to recompute (empty input after filtering)")
     o = bars["open"].to_numpy(float)
     c = bars["close"].to_numpy(float)
+    bad = ~np.isfinite(o) | ~np.isfinite(c)
+    if bad.any():
+        raise ValueError(f"{int(bad.sum())} bar(s) have no open or close (first at row "
+                         f"{int(np.argmax(bad))}); fill or drop them before recomputing")
     tgt = np.nan_to_num(np.asarray(target, float), nan=0.0)
     if len(tgt) != n:
         raise ValueError(f"target has {len(tgt)} rows, bars have {n}; align them on time first")
@@ -116,8 +131,9 @@ def ledger(bars: pd.DataFrame, target, *, interval: str, execution: str = "next-
     t = pd.to_datetime(bars[time_col], utc=True).reset_index(drop=True)
     known_at = t + qsio.interval_timedelta(interval)
     fund_rate = np.zeros(n)
+    fund_lin = np.zeros(n)   # sum of mark x rate over the bar's settlements (linear)
+    fund_inv = np.zeros(n)   # sum of rate / mark (inverse)
     is_settle = np.zeros(n, bool)
-    fund_px = c.copy()
     n_settle = 0
     if funding is not None and len(funding):
         inside, pos = _match_settlements(known_at, funding, interval)
@@ -126,10 +142,17 @@ def ledger(bars: pd.DataFrame, target, *, interval: str, execution: str = "next-
             raise ValueError(f"{missing} funding settlement(s) fall in a gap in the bars; fill the gap "
                              "or drop those settlements deliberately")
         rates = funding.loc[inside, "rate"].to_numpy(float)
-        np.add.at(fund_rate, pos, rates)
-        is_settle[pos] = True
+        if not np.isfinite(rates).all():
+            raise ValueError(f"{int((~np.isfinite(rates)).sum())} funding settlement(s) have no rate; "
+                             "a settled rate is never missing, so find it or drop the row deliberately")
+        mark = c[pos].copy()                                  # the close of that bar is the price at s
         if "mark" in funding.columns:
-            fund_px[pos] = funding.loc[inside, "mark"].to_numpy(float)
+            m = funding.loc[inside, "mark"].to_numpy(float)
+            mark = np.where(np.isfinite(m) & (m > 0), m, mark)
+        np.add.at(fund_rate, pos, rates)
+        np.add.at(fund_lin, pos, mark * rates)
+        np.add.at(fund_inv, pos, rates / mark)
+        is_settle[pos] = True
         n_settle = int(inside.sum())
 
     cv = float(contract_value)
@@ -148,7 +171,8 @@ def ledger(bars: pd.DataFrame, target, *, interval: str, execution: str = "next-
         if sizing == "units":
             q = eff[k]
         elif eff[k] != w_prev or (k == 0 and eff[k] != 0):
-            base = capital if sizing == "fixed-notional" else equity + gap
+            # compounding on an account that is gone opens nothing (not a reversed position)
+            base = capital if sizing == "fixed-notional" else max(equity + gap, 0.0)
             q = eff[k] * base * F / cv if inverse else eff[k] * base / F
         else:
             q = q_prev
@@ -159,7 +183,7 @@ def ledger(bars: pd.DataFrame, target, *, interval: str, execution: str = "next-
         gross = gap + value_change(q, F, c[k])
         fund = 0.0
         if is_settle[k] and q != 0.0:
-            fund = -(q * cv / fund_px[k] if inverse else q * fund_px[k]) * fund_rate[k]
+            fund = -(q * cv * fund_inv[k] if inverse else q * fund_lin[k])
         net = gross - fee - spr - slip + fund
         equity += net
         rows[k] = (q, q - q_prev, F, traded, gross, fee, spr, slip, fund)
@@ -171,7 +195,7 @@ def ledger(bars: pd.DataFrame, target, *, interval: str, execution: str = "next-
     out["settlement"] = is_settle
     out["funding_rate"] = fund_rate
     out.attrs.update(dict(execution=execution, sizing=sizing, capital=capital, interval=interval,
-                          inverse=inverse, n_settlements=n_settle, fee_bps=fee_bps,
+                          inverse=inverse, contract_value=cv, n_settlements=n_settle, fee_bps=fee_bps,
                           slippage_bps=slippage_bps))
     return out
 
@@ -187,7 +211,9 @@ def returns(led: pd.DataFrame, col: str = "net_pnl", capital: float | None = Non
 
 
 def _peak_notional(led: pd.DataFrame) -> float:
-    pk = float((led["position"].abs() * led["fill_price"]).max())
+    q, px = led["position"].abs(), led["fill_price"]
+    cv = led.attrs.get("contract_value", 1.0)
+    pk = float((q * cv / px).max() if led.attrs.get("inverse") else (q * px).max())
     return pk if pk > 0 else 1.0
 
 
@@ -203,7 +229,8 @@ def summarize(led: pd.DataFrame, capital: float | None = None) -> dict:
                                             "funding", "net_pnl", "traded_notional")}
     r_net, r_gross = returns(led, "net_pnl", cap), returns(led, "gross_pnl", cap)
     eq = cap + led["net_pnl"].cumsum()
-    dd = float((eq / eq.cummax() - 1).min()) if len(eq) else 0.0
+    peak = np.maximum.accumulate(np.concatenate([[cap], eq.to_numpy(float)]))[1:]  # from the start
+    dd = float((eq.to_numpy(float) / peak - 1).min()) if len(eq) else 0.0
     turnover = tot["traded_notional"]
     be = (tot["gross_pnl"] + tot["funding"]) / turnover * 1e4 if turnover > 0 else float("nan")
     be_gross = tot["gross_pnl"] / turnover * 1e4 if turnover > 0 else float("nan")
@@ -236,7 +263,7 @@ def add_backtest_args(p: argparse.ArgumentParser) -> None:
                         "position held during bar t (then timing cannot be checked from data)")
     g.add_argument("--sizing", choices=SIZINGS, default="units",
                    help="units (qty or contracts), fixed-notional (weight x capital), compound "
-                        "(weight x current equity)")
+                        "(weight x current equity); weights are re-sized when the weight changes")
     g.add_argument("--capital", type=float, help="account size in quote currency (coin if --inverse)")
     g.add_argument("--fee-bps", type=float, default=0.0, help="fee per fill on traded notional, bp")
     g.add_argument("--half-spread-bps", type=float, default=0.0, help="constant half spread, bp")
@@ -256,7 +283,24 @@ def add_backtest_args(p: argparse.ArgumentParser) -> None:
 
 
 def _read_any(path: str) -> pd.DataFrame:
+    if not Path(path).exists():
+        raise SystemExit(f"{path} does not exist")
     return pd.read_parquet(path) if str(path).endswith(".parquet") else pd.read_csv(path)
+
+
+def to_utc(x: pd.Series, what: str, name: str = "time") -> pd.Series:
+    """qsio.to_utc (epoch s/ms/us/ns by magnitude, not all as ns), failing with the file's name."""
+    try:
+        return qsio.to_utc(x, name)
+    except ValueError as exc:
+        raise SystemExit(f"{what}: {exc}") from None
+
+
+def _need(df: pd.DataFrame, cols, what: str, hint: str = "") -> None:
+    miss = [c for c in cols if c not in df.columns]
+    if miss:
+        raise SystemExit(f"{what} has no column(s) {miss} (has {list(df.columns)}); "
+                         + (hint or "rename them or pass the flag that names them"))
 
 
 def _one_symbol(df: pd.DataFrame, args, what: str) -> pd.DataFrame:
@@ -288,19 +332,38 @@ def load_inputs(args) -> tuple[pd.DataFrame, np.ndarray, pd.DataFrame | None, np
     tc = args.time_col
     if args.source == "file" and args.input:
         raw = _one_symbol(_read_any(args.input), args, args.input)
-        bars = qsio._to_float64(raw.assign(**{tc: pd.to_datetime(raw[tc], utc=True)}))
+        _need(raw, [tc, "open", "high", "low", "close"], args.input, "pass --time-col, or rename to "
+              "time, open, high, low, close")
+        bars = qsio._to_float64(raw.assign(**{tc: to_utc(raw[tc], args.input, tc)}))
         if not bars[tc].is_monotonic_increasing or bars[tc].duplicated().any():
             raise SystemExit(f"{args.input}: '{tc}' must be sorted and unique per symbol")
         prov = f"your file {args.input}" + (f", {args.symbol}" if args.symbol else "")
     else:
         bars, prov = qsio.load_from_args(args)
     bars = bars.rename(columns={tc: "time"}) if tc != "time" else bars
+    px = bars[["open", "high", "low", "close"]].to_numpy(float)
+    if (~np.isfinite(px)).any():
+        bad = ~np.isfinite(px).all(axis=1)
+        raise SystemExit(f"{int(bad.sum())} bar(s) have a missing open/high/low/close (first at "
+                         f"{bars['time'].iloc[int(np.argmax(bad))]}); fill or drop them deliberately "
+                         "(market-data-hygiene)")
     if args.positions:
         pos = _one_symbol(_read_any(args.positions), args, args.positions)
-        pos[tc] = pd.to_datetime(pos[tc], utc=True)
-        pos = pos.rename(columns={tc: "time"}) if tc != "time" else pos
+        _need(pos, [tc], args.positions, "pass --time-col")
         if args.pos_col not in pos.columns:
             raise SystemExit(f"{args.positions} has no column '{args.pos_col}'; pass --pos-col")
+        pos[tc] = to_utc(pos[tc], args.positions, tc)
+        pos = pos.rename(columns={tc: "time"}) if tc != "time" else pos
+        if pos["time"].duplicated().any():
+            raise SystemExit(f"{args.positions}: {int(pos['time'].duplicated().sum())} duplicated times; "
+                             "one target per bar (pass --symbol if the file holds several)")
+        unmatched = int((~pos["time"].isin(bars["time"])).sum())
+        if unmatched == len(pos):
+            raise SystemExit(f"{args.positions}: no time matches a bar's time; both must be the bar's "
+                             "open in UTC (check --time-col, time zone and epoch units)")
+        if unmatched:
+            print(f"note: {unmatched} of {len(pos)} rows of {args.positions} match no bar and are "
+                  "ignored; bars without a target are flat", file=sys.stderr)
         bars = bars.drop(columns=[args.pos_col], errors="ignore").merge(
             pos[["time", args.pos_col]], on="time", how="left")
     if args.pos_col not in bars.columns:
@@ -308,25 +371,39 @@ def load_inputs(args) -> tuple[pd.DataFrame, np.ndarray, pd.DataFrame | None, np
     target = bars[args.pos_col].to_numpy(float)
     if args.positions_are == "held":
         target = np.concatenate([target[1:], [np.nan]])  # held in t+1 = decided at end of t
-    hs = bars[args.spread_col].to_numpy(float) / 2 if args.spread_col else args.half_spread_bps
+    if args.spread_col:
+        _need(bars, [args.spread_col], "the bars", "pass --spread-col with the bars' spread column (bp)")
+        hs = bars[args.spread_col].to_numpy(float) / 2
+        if np.isnan(hs).any():
+            print(f"note: {int(np.isnan(hs).sum())} bars have no '{args.spread_col}'; no spread is "
+                  "charged on fills after them", file=sys.stderr)
+    else:
+        hs = args.half_spread_bps
     funding = None
     if args.funding:
         funding = _one_symbol(_read_any(args.funding), args, args.funding)
-        funding["settle_ts"] = pd.to_datetime(funding["settle_ts"], utc=True)
-        if "rate" not in funding.columns:
-            raise SystemExit(f"{args.funding} needs columns settle_ts, rate [, mark]")
+        _need(funding, ["settle_ts", "rate"], args.funding,
+              "the settled funding file needs settle_ts (UTC), rate [, mark]; rename its columns")
+        funding["settle_ts"] = to_utc(funding["settle_ts"], args.funding, "settle_ts")
     elif args.funding_bars:
-        fb = qsio.load_table(args.funding_bars, time_col=tc).rename(columns={tc: "time"})
+        fb = _one_symbol(_read_any(args.funding_bars), args, args.funding_bars)
+        _need(fb, [tc, "funding_rate"], args.funding_bars,
+              "the funding bars need the time column and funding_rate (the running estimate)")
+        fb[tc] = to_utc(fb[tc], args.funding_bars, tc)
+        fb = fb.rename(columns={tc: "time"}) if tc != "time" else fb
         funding = settlements_from_bars(fb, args.interval, args.settle_every)
     return bars.reset_index(drop=True), target, funding, hs, prov
 
 
 def ledger_from_args(args, bars, target, funding, hs, execution=None) -> pd.DataFrame:
     ex = execution or ("same-close" if args.same_bar else "next-open")
-    return ledger(bars, target, interval=args.interval, execution=ex, sizing=args.sizing,
-                  capital=args.capital, fee_bps=args.fee_bps, half_spread_bps=hs,
-                  slippage_bps=args.slippage_bps, funding=funding, inverse=args.inverse,
-                  contract_value=args.contract_value)
+    try:
+        return ledger(bars, target, interval=args.interval, execution=ex, sizing=args.sizing,
+                      capital=args.capital, fee_bps=args.fee_bps, half_spread_bps=hs,
+                      slippage_bps=args.slippage_bps, funding=funding, inverse=args.inverse,
+                      contract_value=args.contract_value)
+    except ValueError as exc:  # a message that says what to fix, not a traceback
+        raise SystemExit(str(exc)) from None
 
 
 def fmt(x, nd=2) -> str:

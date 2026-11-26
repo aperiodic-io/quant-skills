@@ -43,7 +43,8 @@ this repository is published by Aperiodic): `--source aperiodic --sample btc-5m 
    Fix every `leak`. Read every `check` line and fix or justify it. `label` rows (targets built
    with `shift(-k)`) are fine only if they never enter the features.
 2. **Make the features a function**: `make_features(df) -> DataFrame`, one row per input row, same
-   index, no `dropna` inside, deterministic (seed anything random).
+   index (or `time` as the index), no `dropna` inside, deterministic (seed anything random), on
+   data sorted by time.
 3. **Run the truncation test**:
    ```bash
    python3 scripts/truncation_test.py --feature features.py:make_features --input bars.parquet
@@ -71,7 +72,8 @@ this repository is published by Aperiodic): `--source aperiodic --sample btc-5m 
 - **Centred windows look like signal on pure noise.** On a random walk of 20,000 bars, close minus
   its centred 21-bar mean has a next-bar rank IC of -0.35; the trailing version has -0.00. Any
   `center=True`, `np.convolve(..., mode="same")`, `scipy.signal.savgol_filter` or `filtfilt` does
-  the same. The static scan misses the filters; the truncation test does not.
+  the same. The static scan names these, not a centred filter you wrote yourself; the truncation
+  test catches both.
 - **`shift(-k)` belongs in labels only.** In a feature it is the next bar's value.
 - **`bfill` and `interpolate` fill a gap with the value after it.** Use `ffill`, or leave it missing.
 - **Same-bar execution**: `signal * ret` on the same row trades bar t's return with a signal

@@ -7,11 +7,11 @@ Offline. Run with -s to see the numbers.
 """
 from __future__ import annotations
 
+import io
 import json
 import re
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 import ofi
@@ -83,3 +83,42 @@ def test_coinbase_maker_side_trap():
         assert pat.search(good), good
     for bad in ('{"net_taker_buy_btc": -1.1}', '{"net_taker_buy_btc": 1.45}', '{"net_taker_buy_btc": 11.0}'):
         assert not pat.search(bad), bad
+
+
+def test_binance_aggtrades_signal_case(tmp_path, capsys):
+    """order-flow-imbalance--binance-aggtrades-signal: the prompt's generator, then the numbers its
+    graders state: net taker selling 185.8 BTC, same-minute R^2 about 0.69, next-minute about 0.003."""
+    case = "order-flow-imbalance--binance-aggtrades-signal"
+    text = (EVALS / case / "prompt.md").read_text()
+    code = text.split("```python\n", 1)[1].split("```", 1)[0]
+    csv = tmp_path / "BTCUSDT-aggTrades-sample.csv"
+    exec(code.replace('"BTCUSDT-aggTrades-sample.csv"', repr(str(csv))), {})
+    a = pd.read_csv(csv)
+    buy, sell = a.quantity[~a.is_buyer_maker].sum(), a.quantity[a.is_buyer_maker].sum()
+    out = tmp_path / "r.json"
+    ofi.main(["trades", "--input", str(csv), "--time-col", "transact_time", "--side-col", "is_buyer_maker",
+              "--side-convention", "binance-m", "--interval", "1m", "--horizons", "1", "--json", str(out)])
+    capsys.readouterr()
+    r = json.loads(out.read_text())
+    c, p = r["contemporaneous"], r["predictive"]["1"]
+    print(f"aggtrades case: taker buys {buy:.1f}, sells {sell:.1f}, net {buy - sell:+.1f} BTC; same-minute "
+          f"R2 {c['r2']:.4f} (t {c['t']:.1f}), next-minute R2 {p['r2']:.4f} (t {p['t']:.2f})")
+    assert round(buy, 1) == 2442.3 and round(sell, 1) == 2628.2 and round(buy - sell, 1) == -185.8
+    assert round(c["r2"], 2) == 0.69 and r["side_check"] == "ok"
+    assert p["r2"] < 0.005 and abs(p["t"]) < 2
+
+
+def test_cross_venue_units_case():
+    """order-flow-imbalance--cross-venue-units: Binance m and OKX contracts (ctVal 0.01) -> -0.2 BTC."""
+    case = "order-flow-imbalance--cross-venue-units"
+    blocks = (EVALS / case / "prompt.md").read_text().split("```\n")
+    bn = pd.read_csv(io.StringIO(blocks[1]))
+    okx = pd.read_csv(io.StringIO(blocks[3]))
+    net_bn = float((ofi.sign_trades(bn, "binance-m", "is_buyer_maker", "px") * bn.quantity).sum())
+    net_okx = float((ofi.sign_trades(okx, "okx", "side", "px") * okx.sz * 0.01).sum())
+    flipped = -net_bn + net_okx
+    raw_contracts = net_bn + float((ofi.sign_trades(okx, "okx", "side", "px") * okx.sz).sum())
+    print(f"cross-venue: Binance {net_bn:+.1f}, OKX {net_okx:+.1f}, combined {net_bn + net_okx:+.1f} BTC "
+          f"(m flipped {flipped:+.1f}, contracts as BTC {raw_contracts:+.1f})")
+    assert round(net_bn, 10) == 0.3 and round(net_okx, 10) == -0.5 and round(net_bn + net_okx, 10) == -0.2
+    assert round(flipped, 10) == -0.8 and round(raw_contracts, 10) == -49.7

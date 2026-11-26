@@ -186,3 +186,58 @@ def test_leakage_demo_domain_check_1_15():
     print(f"random walk, 20-bar labels: shuffled K-fold {sh:.3f}, purged + embargoed {pu:.3f}")
     assert sh > 0.6 and abs(pu - 0.5) < 0.02
     assert round(sh, 3) == 0.666 and round(pu, 3) == 0.498
+
+
+# ----------------------------------------------------------------------------- regressions
+def test_a_configuration_that_never_traded_counts_as_sharpe_zero(tmp_path, capsys):
+    rng = np.random.default_rng(1)
+    M = rng.normal(0, 0.01, (1000, 20))
+    M[:, 3] += 0.002
+    M[:, 0] = 0.0  # never traded: 0/0 Sharpe was NaN, np.argmax picked it as the in-sample best
+    got = pbo.pbo(M, 16)
+    assert got["pbo"] == 0.0 and np.isfinite(got["logits"]).all()
+    assert pbo._sharpe(np.array([5.0]), np.zeros((1, 2)), np.zeros((1, 2))).tolist() == [[0.0, 0.0]]
+    f = tmp_path / "dead.csv"
+    pd.DataFrame(M).add_prefix("c").to_csv(f, index=False)
+    res = dsr.main(["--input", str(f), "--interval", "1d"])  # KMeans raised on NaN correlations
+    capsys.readouterr()
+    assert res["best_trial"] == "c3" and 0 < res["dsr"] < 1 and any("never moved" in w for w in res["warnings"])
+    assert dsr.from_trials(M)["sr_var"] == pytest.approx(np.var(np.r_[0.0, M[:, 1:].mean(0) / M[:, 1:].std(0, ddof=1)], ddof=1))
+
+
+def test_bad_inputs_fail_with_a_message(tmp_path):
+    for argv, msg in ((["--sr", "0.1", "--sr-units", "period", "--n-obs", "1", "--n-trials", "10"], "n-obs"),
+                      (["--sr", "0.1", "--sr-units", "period", "--n-obs", "100", "--n-trials", "10",
+                        "--sr-var", "0.5", "--var-units", "annual"], "periods-per-year"),
+                      (["--sr", "2", "--sr-units", "annual", "--interval", "1D", "--n-obs", "100",
+                        "--n-trials", "10"], "interval")):
+        with pytest.raises(SystemExit, match=msg):
+            dsr.main(argv)
+    rng = np.random.default_rng(0)
+    f = tmp_path / "trials.csv"
+    pd.DataFrame(rng.normal(0, 0.01, (200, 4))).add_prefix("c").to_csv(f, index=False)
+    with pytest.raises(SystemExit, match="even"):
+        pbo.main(["--input", str(f), "--blocks", "15"])
+    short = tmp_path / "short.csv"
+    pd.DataFrame(rng.normal(0, 0.01, (20, 4))).add_prefix("c").to_csv(short, index=False)
+    with pytest.raises(SystemExit, match="fewer blocks"):  # was a ValueError traceback
+        pbo.main(["--input", str(short), "--blocks", "16"])
+    s = tmp_path / "samples.csv"
+    df = pd.DataFrame({"time": pd.date_range("2025-01-01", periods=300, freq="h", tz="UTC"),
+                       "f1": rng.normal(size=300), "y": rng.integers(0, 2, 300)})
+    df.to_csv(s, index=False)
+    for argv in (["--features", "f1,f2", "--horizon", "5"], ["--features", "f1", "--label", "lab", "--horizon", "5"],
+                 ["--features", "f1", "--t1-col", "end"]):
+        with pytest.raises(SystemExit, match="no column"):
+            purged_cv.main(["--input", str(s)] + argv)
+    df["end"] = df["time"] + pd.Timedelta("5h")
+    df.loc[295:, "end"] = pd.NaT  # the last labels are not known yet
+    df.to_csv(s, index=False)
+    with pytest.raises(SystemExit, match="label end unknown"):
+        purged_cv.main(["--input", str(s), "--features", "f1", "--t1-col", "end"])
+    with pytest.raises(ValueError, match="NaN/NaT"):  # NaT compares False: it would never be purged
+        purged_cv.PurgedKFold(5, t1=df["end"], t0=df["time"])
+    df["end"] = df["end"].fillna(df["time"].iloc[-1])
+    df.drop(columns="time").to_csv(s, index=False)
+    with pytest.raises(SystemExit, match="label start"):
+        purged_cv.main(["--input", str(s), "--features", "f1", "--t1-col", "end", "--splits-only"])

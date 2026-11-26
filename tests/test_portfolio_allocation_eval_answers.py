@@ -18,6 +18,7 @@ import pytest
 import scipy.cluster.hierarchy as sch
 
 import allocate
+import vol_target
 
 EVALS = Path(__file__).resolve().parents[1] / "plugins" / "quant-portfolio-risk" / "evals"
 EXHIBIT7_HRP = np.array([7.00, 7.59, 10.84, 19.03, 9.72, 10.19, 6.62, 9.10, 7.12, 12.79])
@@ -164,3 +165,11 @@ def test_vol_target_daily_case_numbers():
     assert round(right[0], 3) == 0.242 and round(right[1], 2) == -0.19
     assert abs(same[0] - 0.203) < 0.001 and round(same[1], 2) == 0.22      # "about 20.3%" (20.25)
     assert round(wrong252[1], 2) == -0.16
+    # vol_target.py --window 30 is the user's estimator, past-only: the same numbers
+    rr = pd.Series(r, index=scope["df"]["date"])
+    vt = vol_target.run(rr, 0.20, 365, 0, 3.0, 0, 0, window=30)
+    la = vol_target.run(rr, 0.20, 365, 0, 3.0, 0, 0, window=30, same_bar=True)
+    print(f"vol_target.py --window 30: {vt['realised_vol']:.2%} Sharpe {vt['sharpe']:.2f}; look-ahead "
+          f"{la['realised_vol']:.2%} {la['sharpe']:+.2f}")
+    assert abs(vt["realised_vol"] - right[0]) < 1e-12 and abs(vt["sharpe"] - right[1]) < 1e-12
+    assert abs(la["realised_vol"] - same[0]) < 0.001 and round(la["sharpe"], 2) == 0.22  # warm-up 1 bar longer

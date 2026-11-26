@@ -203,7 +203,9 @@ def test_eval_centred_filter_only_flow_smooth_leaks(tmp_path):
                        "flow": rng.normal(0, 1, n)})
     res = tt.truncation_test(tt.load_function(f"{tmp_path / 'features.py'}:make_features"), df)
     assert [c for c, r in res["columns"].items() if r["leaks"]] == ["flow_smooth"]
-    assert sc.scan_code(module, "features.py") == []  # the static scan does not see it
+    found = sc.scan_code(module, "features.py")  # the scan names np.convolve(mode="same") too
+    assert [(f["rule"], f["severity"]) for f in found] == [("centred-filter", "leak")]
+    assert "mode=\"same\"" in found[0]["code"]
 
 
 def test_eval_zscore_data_full_sample_inflates_sharpe():
@@ -218,3 +220,75 @@ def test_eval_zscore_data_full_sample_inflates_sharpe():
     trail = sharpe((x - x.rolling(168).mean()) / x.rolling(168).std())
     print(f"\nz-score eval data: Sharpe with full-sample z {full:.1f}, with 168-hour trailing z {trail:.1f}")
     assert full > trail + 5
+
+
+# ---------------------------------------------------------------- regressions: scan false negatives
+
+MISSED = textwrap.dedent('''
+    a = df["x"].shift(-h)
+    b = df["x"].shift(periods = -horizon)
+    c = df["x"].diff(-1)
+    d = df["x"].pct_change(periods=-12)
+    e = np.roll(x, -1)
+    f = df["x"].reindex(idx, method="nearest")
+    g = df["x"] / df["x"].abs().max()
+    h = close / close.iloc[-1]
+    i = x.sub(x.mean()).div(x.std())
+    j = (x - np.mean(x)) / np.std(x)
+    k = df["x"].rank(pct=True)
+    l = pd.cut(df["x"], 10)
+    m = px.merge(flow[["time", "f"]], left_on="ts", right_on="time", how="left")
+    n = df.merge(oi, on=["asset", "time"])
+    o = pd.merge_asof(df.sort_values("time"), oi.sort_values("time"), on="time")
+    p = pd.merge_asof(a.sort_values("t"), b.sort_values("t"), on="t",
+                      direction="forward")
+    q = pd.Series(np.convolve(x, w, mode="same"))
+    r = filtfilt(b_, a_, x)
+    s = savgol_filter(x, 11, 3)
+    t = gaussian_filter1d(x, 3)
+    u = df["x"] - df["x"].mean()
+''').strip().splitlines()
+
+LOOKALIKES = textwrap.dedent('''
+    a = x.expanding().rank(pct=True)
+    b = df.groupby("time")["x"].rank(pct=True)
+    c = x.rolling(168).rank(pct=True)
+    d = pd.cut(df["x"], [-np.inf, -1, 1, np.inf])
+    e = pd.merge_asof(bars.sort_values("known_at"), oi.sort_values("known_at"), on="known_at")
+    f = train_test_split(X, y, test_size=len(X) // 5, shuffle=False)
+    g = np.roll(x, 1)
+    h = df["x"].diff(1) / df["x"].shift(1)
+    i = df["x"] / df["x"].rolling(20).std()
+    j = lfilter([1.0], [1.0, -0.9], x)
+''').strip().splitlines()
+
+
+def test_scan_finds_variants_it_used_to_miss():
+    """Each line is a leak the scan missed: a variable shift, diff/pct_change(-k), np.roll, nearest
+    fill, scaling by the whole-sample max or last value, full-column rank, pd.cut with a bin count,
+    left_on/on=[...] joins, nested parentheses in merge_asof, and the named centred filters."""
+    found = sc.scan_code("\n".join(MISSED), "missed.py")
+    hits = {f["line"] for f in found if f["severity"] in ("leak", "check")}
+    missed = [MISSED[i - 1] for i in range(1, len(MISSED) + 1) if i not in hits and i != 17]
+    assert not missed, missed
+    sev = {f["line"]: f["severity"] for f in found}
+    assert sev[7] == "leak" and sev[15] == "check" and sev[16] == "leak"  # max-scaling; merge_asof
+    assert not [f for f in sc.scan_code("\n".join(LOOKALIKES), "ok.py")], "false alarms on look-alikes"
+
+
+def test_truncation_accepts_a_time_index_and_rejects_unsorted(tmp_path):
+    f = tmp_path / "f.py"
+    f.write_text("def by_time(df):\n"
+                 "    d = df.set_index('time')\n"
+                 "    return (d['close'] - d['close'].rolling(21, center=True).mean()).rename('c')\n")
+    res = tt.truncation_test(tt.load_function(f"{f}:by_time"), bars(500))
+    assert res["columns"]["c"]["leaks"] is True
+    with pytest.raises(SystemExit, match="not sorted"):
+        tt.truncation_test(tt.load_function(f"{f}:by_time"), bars(500).iloc[::-1])
+
+
+def test_a_label_keyed_by_an_f_string_is_a_label_not_a_leak():
+    found = sc.scan_code('out[f"fwd_{h}"] = lp.shift(-(lag + h)) - lp.shift(-lag)\n', "x.py")
+    assert [f["severity"] for f in found] == ["label"]
+    found = sc.scan_code('df[f"feat_{h}"] = lp.shift(-h)\n', "x.py")
+    assert [f["severity"] for f in found] == ["leak"]

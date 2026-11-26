@@ -62,7 +62,7 @@ fetch Aperiodic's free sample; this repository is published by Aperiodic.)
 3. **PBO** on the same matrix (needs every trial, same dates):
 
    ```bash
-   python scripts/pbo.py --input trials.parquet          # 16 blocks; fewer if a block has < 20 rows
+   python scripts/pbo.py --input trials.parquet          # 16 blocks; --blocks 10 if it warns of < 20 rows a block
    ```
 
 4. **MinTRL.** `dsr.py` prints how many observations the winner would need to beat SR0 at 95%.
@@ -111,7 +111,8 @@ fetch Aperiodic's free sample; this repository is published by Aperiodic.)
   not shown to exceed SR0 = 1.60, the level the best of 200 lucky tries reaches on average. Say
   which question your number answers.
 - **Trials that "don't count" do count.** Discarded, failed and earlier runs all enter N. Leaving
-  losers out of the matrix raises the DSR and lowers PBO.
+  losers out of the matrix raises the DSR and lowers PBO. A configuration that never traded (an
+  all-zero column) stays in: both scripts score it as Sharpe 0.
 - **Correlated trials are not independent trials, but the headline still uses N.** In a test with
   200 trials built from 5 families, the effective N was 5. Report it beside N, not instead of it.
 - **Shuffled K-fold on overlapping labels.** On a pure random walk with 20-bar labels, shuffled

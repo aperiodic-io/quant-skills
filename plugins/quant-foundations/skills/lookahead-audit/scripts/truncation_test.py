@@ -49,11 +49,14 @@ def load_function(spec: str):
     return getattr(mod, func)
 
 
-def _as_frame(out, index) -> pd.DataFrame:
+def _as_frame(out, index, times=None) -> pd.DataFrame:
     if isinstance(out, pd.Series):
         out = out.to_frame(out.name if out.name is not None else "feature")
     if not isinstance(out, pd.DataFrame):
         raise SystemExit("the feature function must return a pandas DataFrame or Series")
+    if times is not None and len(out) == len(index) and not out.index.equals(index) \
+            and out.index.equals(pd.Index(times)):
+        out = out.set_axis(index)  # the function did set_index("time"): same rows, same order
     if len(out) != len(index) or not out.index.equals(index):
         raise SystemExit(f"the feature function returned {len(out)} rows for {len(index)} input rows; "
                          "return one row per input row with the input's index (do not dropna inside)")
@@ -70,8 +73,12 @@ def truncation_test(func, df: pd.DataFrame, *, time_col: str = "time", cuts: int
                     min_history: int | None = None, tol: float = 1e-12, seed: int = 0) -> dict:
     df = df.reset_index(drop=True)
     n = len(df)
-    full = _as_frame(func(df.copy()), df.index)
-    again = _as_frame(func(df.copy()), df.index)
+    times = df[time_col] if time_col in df.columns else None
+    if times is not None and not pd.Index(times).is_monotonic_increasing:
+        raise SystemExit(f"'{time_col}' is not sorted ascending: sort the data by time first, or a cut at "
+                         "row k is not a cut at a time")
+    full = _as_frame(func(df.copy()), df.index, times)
+    again = _as_frame(func(df.copy()), df.index, times)
     if not all((~_mismatch(full[c].to_numpy(), again[c].to_numpy(), tol)).all() for c in full.columns):
         raise SystemExit("the feature function is not deterministic (two runs on the same data differ); "
                          "fix its seed first")
@@ -83,7 +90,8 @@ def truncation_test(func, df: pd.DataFrame, *, time_col: str = "time", cuts: int
     res = {c: {"cuts_failed": 0, "first_leak_row": None, "max_abs_diff": 0.0, "rows_back": [],
               "share_back": []} for c in full.columns}
     for k in ks:
-        part = _as_frame(func(df.iloc[: k + 1].copy()), df.index[: k + 1])
+        part = _as_frame(func(df.iloc[: k + 1].copy()), df.index[: k + 1],
+                         None if times is None else times.iloc[: k + 1])
         for c in full.columns:
             if c not in part.columns:
                 continue

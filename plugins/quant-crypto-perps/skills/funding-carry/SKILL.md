@@ -30,7 +30,8 @@ Two kinds of input, both in the canonical schema (rates as decimals, times in UT
   `notional_price` (mark or oracle at settlement). `carry.py` also reads the venues' own shapes:
   Binance's API export (`fundingTime` in ms, `fundingRate`, `markPrice`), Binance's monthly archive
   (`calc_time`, `funding_interval_hours`, `last_funding_rate`, as the .zip), Hyperliquid's
-  `fundingHistory` (`time`, `fundingRate`).
+  `fundingHistory` (`time`, `fundingRate`) and OKX's `funding-rate-history` (`fundingTime`,
+  `realizedRate`, preferred over the forecast `fundingRate`), either as CSV or the saved JSON.
 - **Running estimates as bars** (`funding`): `time` (bar open), `funding_rate`, optional
   `funding_rate_update_frequency` (0 = the estimate did not change in that bar).
 
@@ -51,7 +52,8 @@ change these rules.
 
 1. **Get settled rates, not estimates.** If the user has the venue's settled history, use it. If
    they only have a running-estimate series, rebuild the settlements: the rate paid at T is in the
-   bar that **ends** at T (labelled T minus one bar), never the bar labelled T.
+   bar that **ends** at T (labelled T minus one bar), never the bar labelled T. `carry.py`
+   refuses estimate bars (an update-count column, or rows under an hour apart) and says so.
    ```bash
    python3 scripts/settled_funding.py --input funding_5m.parquet --venue binance --out settled.csv
    ```
@@ -67,7 +69,8 @@ change these rules.
    fixed schedule and says so: report that assumption.
 3. **Compute the carry of the user's side.** Positive rate = longs pay shorts, on all three venues.
    The script infers each settlement's interval from the gaps when the file has no interval column
-   (Binance's API export has none) and prints the counts: check them.
+   (Binance's API export has none) and prints the counts: check them. A gap longer than the
+   venue's longest interval (8h; Hyperliquid 1h) is reported as missing settlements.
    ```bash
    python3 scripts/carry.py ledger --input settled.csv --side short --notional 100000
    python3 scripts/carry.py ledger --input settled.csv --side long --qty 2   # qty x markPrice column
@@ -117,9 +120,10 @@ change these rules.
   rebuilt zeros, so here zero was real. On BTC, the 2 intervals with no update were pinned at the
   0.01% baseline. "No update" means "unchanged"; only the venue's history tells it from a capture
   gap.
-- **Interval changes mid-month.** Binance moves a contract to 1h after a capped settlement (since
-  2025-05-02) and back to 4h after 16 quiet hours (since 2026-01-02); OKX escalates 8h to 4h, 2h,
-  1h. A schedule read from one row is wrong for the rest.
+- **Interval changes mid-month.** As read on 2026-11-24 (`references/venues.md`; re-check):
+  Binance moves a contract to 1h after a capped settlement (since 2025-05-02) and back to 4h after
+  16 quiet hours (since 2026-01-02); OKX escalates 8h to 4h, 2h, 1h. A schedule read from one row
+  is wrong for the rest.
 - **Funding alone is not the trade's return.** Basis convergence, four fees, spot financing and
   the margin on the short perp (squeeze and liquidation risk) all belong in cash-and-carry P&L.
 - **Special rates.** Binance marks dividend adjustments on stock perps `rateType = Special`:

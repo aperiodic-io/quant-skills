@@ -17,6 +17,7 @@ are wrong for estimated residuals. Offline except --source aperiodic; never plac
 from __future__ import annotations
 
 import argparse
+import inspect
 import itertools
 import json
 import sys
@@ -32,8 +33,10 @@ from statsmodels.tsa.vector_ar.vecm import coint_johansen
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qsio  # noqa: E402
 
-warnings.filterwarnings("ignore", category=FutureWarning)
-warnings.filterwarnings("ignore", category=np.exceptions.ComplexWarning)
+# statsmodels 0.15 announces that adfuller will return a result object; ask for today's tuple
+# explicitly where the keyword exists (older statsmodels has no such keyword and returns a tuple).
+ADF_KW = {"result_object": False} if "result_object" in inspect.signature(adfuller).parameters else {}
+MIN_BARS = 20
 
 
 def engle_granger(y: np.ndarray, x: np.ndarray, maxlag: int | None = None,
@@ -50,15 +53,15 @@ def naive_adf_on_residuals(y: np.ndarray, x: np.ndarray, maxlag: int | None = No
     """The common mistake: OLS residuals into adfuller, read against ADF critical values
     (-2.87 at 5%). Returned only to show how far it is from the EG answer."""
     resid = sm.OLS(y, sm.add_constant(x)).fit().resid
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", FutureWarning)   # statsmodels 0.15 result_object notice
-        st, p = adfuller(resid, maxlag=maxlag, autolag=autolag)[:2]
+    st, p = adfuller(resid, maxlag=maxlag, autolag=autolag, **ADF_KW)[:2]
     return {"t": float(st), "p_wrong": float(p)}
 
 
 def johansen(Y: np.ndarray, det_order: int = 0, k_ar_diff: int = 1) -> dict:
     """Johansen trace test; rank = number of hypotheses r <= k rejected in sequence at 5%."""
-    r = coint_johansen(Y, det_order, k_ar_diff)
+    with warnings.catch_warnings():   # statsmodels casts eigenvalues with ~0 imaginary parts
+        warnings.simplefilter("ignore", np.exceptions.ComplexWarning)
+        r = coint_johansen(Y, det_order, k_ar_diff)
     trace, cv95 = r.lr1, r.cvt[:, 1]
     rank = 0
     while rank < len(trace) and trace[rank] > cv95[rank]:
@@ -125,12 +128,25 @@ def main(argv: list[str] | None = None) -> int:
         if tc not in df.columns:
             raise SystemExit(f"--formation-end needs the time column '{tc}'")
         df = df[df[tc] < pd.Timestamp(args.formation_end, tz="UTC")]
+    if bool(args.a) != bool(args.b):
+        raise SystemExit("pass both --a and --b (a pair), --cols A B C (a basket), or --screen")
     cols = args.cols or ([args.a, args.b] if args.a and args.b else
                          [c for c in df.columns if c != tc and pd.api.types.is_numeric_dtype(df[c])])
     missing = [c for c in cols if c not in df.columns]
     if missing:
         raise SystemExit(f"columns {missing} not found; columns are {list(df.columns)}")
+    if len(cols) < 2:
+        raise SystemExit(f"need at least two price columns, got {cols}: pass --a and --b, or --cols")
+    if len(cols) > 12 and not args.screen:
+        raise SystemExit(f"{len(cols)} columns: Johansen critical values exist for up to 12 series; "
+                         "pass --cols with fewer, or --screen to test every pair")
     px = df[cols].astype(float)
+    if len(px) < MIN_BARS:
+        raise SystemExit(f"{len(px)} bars (after --formation-end): a cointegration test needs at least "
+                         f"{MIN_BARS}, and hundreds to have any power; add history")
+    flat = [c for c in cols if px[c].nunique() < 2]
+    if flat:
+        raise SystemExit(f"constant price column(s) {flat}: nothing to test; check the data")
     if px.isna().any().any():
         raise SystemExit(f"{int(px.isna().any(axis=1).sum())} rows have a missing price: align the "
                          "series on common bars first (inner join on time), do not forward-fill gaps")
@@ -173,8 +189,8 @@ def main(argv: list[str] | None = None) -> int:
               "against ADF critical values (-2.87 at 5%), which ignore that the hedge ratio was "
               "estimated.")
         print(f"- Correlation of the {lvl}: {r['corr_of_levels']:.3f} (not evidence of cointegration).")
-        print(f"- Hedge ratio above is full-sample: descriptive only. Trade with a trailing estimate "
-              f"(spread_backtest.py).")
+        print("- Hedge ratio above is full-sample: descriptive only. Trade with a trailing estimate "
+              "(spread_backtest.py).")
         out.update(r)
     else:
         j = johansen(px.values)

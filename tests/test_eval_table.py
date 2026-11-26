@@ -82,3 +82,8 @@ def test_fired_runs_are_counted_and_a_skill_that_never_fired_cannot_meet_the_bar
 
 def test_no_results_says_how_to_get_them(tmp_path):
     assert "run the `evals` workflow" in run(tmp_path)
+
+
+def test_several_worse_cases_are_counted_in_the_plural(tmp_path):
+    write(tmp_path, "opus", "p", [case("w--a", 0.5, 0.6), case("w--b", 0.5, 0.7), case("w--c", 1.0, 0.0)])
+    assert "(2 cases worse)" in run(tmp_path)

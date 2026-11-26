@@ -52,9 +52,17 @@ def resolve_periods(times=None, interval: str | None = None, calendar: str = "24
     """Return (periods per year, interval seconds, a sentence saying where they came from)."""
     inferred = infer_interval_seconds(times)
     sec = None
+    if inferred is not None and inferred < 1.0:
+        raise SystemExit(f"the time column is spaced {inferred:.3g}s apart: integer epoch timestamps "
+                         "were read as nanoseconds. Convert them first (pd.to_datetime(t, unit='s') "
+                         "or unit='ms') or pass --interval with no time column")
     if interval:
-        sec = float(qsio.INTERVAL_SECONDS[interval]) if interval in qsio.INTERVAL_SECONDS \
-            else float(pd.Timedelta(interval).total_seconds())
+        try:
+            sec = float(qsio.INTERVAL_SECONDS[interval]) if interval in qsio.INTERVAL_SECONDS \
+                else float(pd.Timedelta(interval).total_seconds())
+        except ValueError:
+            raise SystemExit(f"--interval {interval} is not an interval; one of "
+                             f"{', '.join(qsio.INTERVAL_SECONDS)}") from None
         if inferred and abs(inferred - sec) / sec > 0.01:
             raise SystemExit(f"--interval {interval} is {sec:.0f}s but the time column is spaced "
                              f"{inferred:.0f}s apart (median). Fix one of them.")
@@ -62,8 +70,9 @@ def resolve_periods(times=None, interval: str | None = None, calendar: str = "24
         sec = inferred
     if periods_per_year:
         return float(periods_per_year), sec, f"{periods_per_year:,.6g} periods a year (given)"
-    for lo, hi, ppy, name in ((27, 32, 12, "monthly"), (88, 93, 4, "quarterly")):
-        if sec is not None and lo * DAY <= sec <= hi * DAY:  # calendar months differ in length
+    for lo, hi, ppy, name in ((6, 8, 52, "weekly"), (27, 32, 12, "monthly"), (88, 93, 4, "quarterly")):
+        if sec is not None and lo * DAY <= sec <= hi * DAY:  # calendar months differ in length; 52
+            # weeks a year on either calendar (as qsio.periods_per_year("1w")), not 252 / 7 = 36
             return float(ppy), sec, f"{ppy} periods a year ({name} returns)"
     if sec is None:
         raise SystemExit("cannot tell the bar interval: pass --interval (5m, 1h, 1d, ...) or "
@@ -125,7 +134,8 @@ def drawdowns(r: np.ndarray) -> dict:
     peak = np.maximum.accumulate(eq)
     dd = eq / peak - 1.0
     trough = int(np.argmin(dd))
-    peak_i = int(np.argmax(eq[: trough + 1])) if trough > 0 else 0
+    # the drawdown starts at the LAST time the equity stood at its running peak before the trough
+    peak_i = int(np.nonzero(eq[: trough + 1] >= peak[trough])[0][-1])
     after = np.nonzero(eq[trough:] >= peak[trough])[0]
     rec = int(trough + after[0]) if len(after) and dd[trough] < 0 else None
     # longest spell under water, peak to recovery (or to the end if not recovered)
@@ -184,6 +194,9 @@ def compute(r, ppy: float, times=None, interval_seconds: float | None = None, rf
     years = n / ppy
     out: dict = {"n_returns": n, "periods_per_year": ppy, "years_of_data": years,
                  "rf_annual": rf, "rf_per_period": rf_p}
+    if not sd > 0:
+        warn.append("the returns do not vary: Sharpe, its interval, PSR and the autocorrelation "
+                    "are undefined (is the column constant, or all zero?)")
 
     if times is not None and len(times) == n and interval_seconds:
         t = pd.to_datetime(pd.Series(times), utc=True)
@@ -221,8 +234,11 @@ def compute(r, ppy: float, times=None, interval_seconds: float | None = None, rf
     lags = acf_lags or newey_west_lags(n)
     from statsmodels.stats.diagnostic import acorr_ljungbox
     from statsmodels.tsa.stattools import acf
-    rhos = acf(ex, nlags=lags, fft=True)[1:]
-    lb_p = float(acorr_ljungbox(ex, lags=[lags])["lb_pvalue"].iloc[0])
+    if sd > 0:
+        rhos = acf(ex, nlags=lags, fft=True)[1:]
+        lb_p = float(acorr_ljungbox(ex, lags=[lags])["lb_pvalue"].iloc[0])
+    else:
+        rhos, lb_p = np.full(lags, np.nan), float("nan")
     eta = lo_eta(int(round(ppy)), rhos)
     out.update(acf_lags=lags, acf=[float(x) for x in rhos], ljung_box_p=lb_p,
                autocorrelation_significant=bool(lb_p < 0.05), lo_eta=eta,
@@ -230,7 +246,9 @@ def compute(r, ppy: float, times=None, interval_seconds: float | None = None, rf
     if lb_p < 0.05:
         warn.append(f"returns are autocorrelated (Ljung-Box p = {lb_p:.3g} at {lags} lags): use the "
                     "Lo-adjusted Sharpe and the bootstrap interval, not sqrt(periods) scaling")
-    if bootstrap:
+    if bootstrap and (n < 20 or not sd > 0):
+        warn.append(f"no block-bootstrap interval: it needs at least 20 varying returns (have {n})")
+    elif bootstrap:
         lo, hi, block = bootstrap_sharpe(ex, ppy, bootstrap, seed)
         out.update(sharpe_ci95_annual_bootstrap=[lo, hi], bootstrap_reps=bootstrap,
                    bootstrap_block=block)
@@ -309,7 +327,11 @@ def library_check(r, ppy: float, rf: float = 0.0, times=None) -> dict:
             }
         except ImportError:
             pass
-    diffs = {lib: max(abs(v - ours[k]) for k, v in d.items()) for lib, d in got.items()}
+    def _gap(d):  # only statistics both sides define (a constant series has no Sharpe or Sortino)
+        g = [abs(v - ours[k]) for k, v in d.items() if ours[k] is not None and math.isfinite(ours[k])
+             and math.isfinite(v)]
+        return max(g) if g else float("nan")
+    diffs = {lib: _gap(d) for lib, d in got.items()}
     return {"values": got, "max_abs_diff": diffs}
 
 
@@ -404,6 +426,12 @@ def returns_from_frame(df: pd.DataFrame, args) -> tuple[np.ndarray, pd.Series | 
             raise SystemExit(f"no 'ret', 'equity' or 'close' column (have {list(df.columns)}); "
                              "pass --ret-col, --equity-col or --price-col")
         v = df[col].to_numpy(dtype=float)
+        ok = np.isfinite(v)
+        if not ok.all():  # drop missing levels BEFORE differencing, so the move across the gap counts
+            print(f"note: dropped {int((~ok).sum())} missing '{col}' values; the return across each "
+                  "gap is kept", file=sys.stderr)
+            v = v[ok]
+            times = times[ok].reset_index(drop=True) if times is not None else None
         if (v <= 0).any():
             raise SystemExit(f"'{col}' has values <= 0; an equity curve or price must be positive "
                              "(dollar PnL is not a return: divide by the capital at risk)")
@@ -446,7 +474,10 @@ def main(argv=None) -> dict:
         args.price_col = "close" if (args.dataset or "ohlcv") == "ohlcv" else None
         if not args.price_col:
             raise SystemExit("with --dataset other than ohlcv, name the price with --price-col")
-    df, provenance = qsio.load_from_args(args)
+    try:
+        df, provenance = qsio.load_from_args(args)
+    except (ValueError, FileNotFoundError) as e:  # unsorted or duplicated time, wrong file type
+        raise SystemExit(str(e)) from None
     r, times, what = returns_from_frame(df, args)
     ppy, sec, how = resolve_periods(times, args.interval, args.calendar, args.periods_per_year)
     res = compute(r, ppy, times=times, interval_seconds=sec, rf=args.rf, mar=args.mar,

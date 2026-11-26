@@ -40,12 +40,16 @@ _SELL = {"sell", "s", "ask", "a", "-1", "-1.0", "short"}
 
 # ----------------------------------------------------------------------------- loading
 def parse_time(s: pd.Series) -> pd.Series:
-    """UTC timestamps from datetimes, ISO strings or integer epochs (unit guessed by size)."""
+    """UTC timestamps from datetimes, ISO strings or epochs (unit guessed by size; fractional
+    float epochs keep their fraction)."""
+    if s.isna().any():
+        raise SystemExit(f"'{s.name}' has {int(s.isna().sum())} missing timestamps; drop those rows")
     if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
         mx = float(np.nanmax(np.abs(s.to_numpy(dtype="float64"))))
         unit = "ns" if mx > 1e17 else "us" if mx > 1e14 else "ms" if mx > 1e11 else "s"
-        print(f"note: '{s.name}' is an integer epoch; read as {unit}", file=sys.stderr)
-        return pd.to_datetime(s.astype("int64"), unit=unit, utc=True)
+        print(f"note: '{s.name}' is a numeric epoch; read as {unit}", file=sys.stderr)
+        v = s.astype("int64") if pd.api.types.is_integer_dtype(s) else s.astype("float64")
+        return pd.to_datetime(v, unit=unit, utc=True)
     return pd.to_datetime(s, utc=True)
 
 
@@ -126,10 +130,10 @@ def sign_trades(df: pd.DataFrame, convention: str, side_col: str | None, price_c
     col = df[side_col]
     if convention == "binance-m":
         if not (pd.api.types.is_bool_dtype(col) or set(col.astype(str).str.lower().unique())
-                <= {"true", "false", "1", "0"}):
+                <= {"true", "false", "1", "0", "1.0", "0.0"}):
             raise SystemExit(f"binance-m expects a boolean m / is_buyer_maker column; '{side_col}' "
                              f"has values {col.unique()[:5]}")
-        m = col.astype(str).str.lower().isin(["true", "1"]).to_numpy()
+        m = col.astype(str).str.lower().isin(["true", "1", "1.0"]).to_numpy()
         return np.where(m, -1.0, 1.0)  # m = true: the buyer was the maker, so the TAKER SOLD
     if pd.api.types.is_bool_dtype(col):
         raise SystemExit(f"'{side_col}' is boolean. If it is Binance's m / isBuyerMaker it is true "
@@ -139,6 +143,9 @@ def sign_trades(df: pd.DataFrame, convention: str, side_col: str | None, price_c
     unknown = ~v.isin(_BUY | _SELL)
     if unknown.mean() > 0.5:
         raise SystemExit(f"'{side_col}' values {v.unique()[:6]} are not buy/sell; name the convention")
+    if unknown.any():
+        print(f"note: {int(unknown.sum())} trades ({unknown.mean():.2%}) have side "
+              f"{sorted(v[unknown].unique())[:5]}: counted as neither buy nor sell", file=sys.stderr)
     if convention == "maker":  # the side of the resting order (e.g. Coinbase Exchange matches)
         s = -s
     return s
@@ -216,16 +223,33 @@ def event_bars(ev: pd.DataFrame, value_cols: dict, price_ts, price, interval: st
 
 
 def bar_bars(df: pd.DataFrame, price_col: str, interval: str, latency: pd.Timedelta,
-             horizons: list[int]) -> pd.DataFrame:
-    """Bar inputs: latency is rounded UP to whole bars (a bar's close is the only price we have)."""
+             horizons: list[int], time_col: str | None = None) -> pd.DataFrame:
+    """Bar inputs: latency is rounded UP to whole bars (a bar's close is the only price we have).
+    With time_col, missing bars are put back as empty rows, so no return spans a gap."""
     step = qsio.interval_timedelta(interval)
     lag = int(math.ceil(latency / step)) if latency > pd.Timedelta(0) else 0
+    missing = 0
+    if time_col is not None and interval != "1mo":       # calendar months are not a fixed step
+        t = pd.DatetimeIndex(parse_time(df[time_col]))
+        if not (t.is_monotonic_increasing and t.is_unique):
+            raise SystemExit(f"bars: '{time_col}' must be sorted and unique; sort and de-duplicate it")
+        gaps = pd.Series(t).diff().dropna()
+        if ((t - t[0]) % step != pd.Timedelta(0)).any() or (len(gaps) and gaps.mode().iloc[0] != step):
+            raise SystemExit(f"bars: '{time_col}' is not on a {interval} grid (most common spacing "
+                             f"{gaps.mode().iloc[0] if len(gaps) else 'n/a'}); pass the right --interval")
+        grid = pd.date_range(t[0], t[-1], freq=step)
+        missing = len(grid) - len(t)
+        df = df.set_index(t).reindex(grid).rename_axis(time_col).drop(columns=[time_col]).reset_index()
+        if missing:
+            print(f"note: {missing} missing {interval} bars put back as empty: returns never span a gap",
+                  file=sys.stderr)
     lp = np.log(df[price_col].astype("float64"))
     out = df.copy()
     out["ret"] = lp.diff()
     for h in horizons:
         out[f"fwd_{h}"] = lp.shift(-(lag + h)) - lp.shift(-lag)
     out.attrs["latency_bars"] = lag
+    out.attrs["missing_bars"] = missing
     return out
 
 
@@ -236,6 +260,18 @@ def add_flow_features(bars: pd.DataFrame, buy: str, sell: str, window: int) -> p
     bars["imbalance"] = (b - s) / tot.where(tot > 0)
     bars["net_norm"] = (b - s) / tot.rolling(window, min_periods=max(5, window // 4)).mean().shift(1)
     return bars
+
+
+def infer_interval(t: pd.Series) -> str:
+    """The bar size of a bar file: the most common spacing, which must be a known interval."""
+    d = parse_time(t).diff().dropna()
+    if d.empty:
+        raise SystemExit("bars: need at least two bars")
+    sec = d.mode().iloc[0].total_seconds()
+    for k, v in qsio.INTERVAL_SECONDS.items():
+        if v == sec:
+            return k
+    raise SystemExit(f"bars: spacing {sec:g}s is not a known interval; pass --interval")
 
 
 # ----------------------------------------------------------------------------- report
@@ -252,7 +288,7 @@ def analyse(bars: pd.DataFrame, feature: str, horizons: list[int], drop_empty: b
                          for h in horizons}
     c = out["contemporaneous"]
     out["side_check"] = ("inverted?" if (c["slope"] < 0 and c["t"] < -3) else
-                         "ok" if c["slope"] > 0 else "inconclusive")
+                         "ok" if (c["slope"] > 0 and c["t"] > 3) else "inconclusive")
     return out
 
 
@@ -266,6 +302,8 @@ def render(res: dict, provenance: str, mode: str, convention: str | None, latenc
     lat = f"{latency}" + (f" (rounded up to {latency_bars} bar(s): bar data)" if latency_bars is not None else "")
     lines += [f"Feature: `{res['feature']}`. Bars used: {res['bars']}"
               + (f" ({res['empty_bars_dropped']} bars with no events dropped)" if res["empty_bars_dropped"] else "")
+              + (f" ({res['missing_bars']} missing bars left empty, so no return spans a gap)"
+                 if res.get("missing_bars") else "")
               + ".", f"Latency assumed: {lat}.", "",
               "| regression | horizon | slope | t (HAC) | R^2 | n |", "|---|---|---|---|---|---|",
               f"| contemporaneous: same bar's return | 0 | {c['slope']:.4g} | {c['t']:.2f} | {c['r2']:.4f} | {c['n']} |"]
@@ -281,6 +319,9 @@ def render(res: dict, provenance: str, mode: str, convention: str | None, latenc
         lines += ["", "WARNING: the price FELL when this convention says takers bought (contemporaneous "
                   "slope negative). The side convention is probably inverted: Binance m / isBuyerMaker = "
                   "true means the taker SOLD; Coinbase match `side` is the maker's side."]
+    elif res["side_check"] == "inconclusive":
+        lines += ["", "Side check inconclusive: the contemporaneous slope is not significant (|t| <= 3), "
+                  "so the impact sign does not verify the side convention here; rebuild a venue aggregate."]
     return "\n".join(lines)
 
 
@@ -311,8 +352,13 @@ def main(argv=None) -> int:
     ap.add_argument("--bars-out", default=None, help="write the per-bar table (parquet or csv) here")
     args = ap.parse_args(argv)
     horizons = [int(h) for h in args.horizons.split(",") if h.strip()]
+    if not horizons or min(horizons) < 1:
+        raise SystemExit("--horizons must be whole bars >= 1, e.g. 1,2,5")
     latency = pd.Timedelta(args.latency)
-    convention, latency_bars = None, None
+    if latency < pd.Timedelta(0):
+        raise SystemExit("--latency must be >= 0: a negative latency starts the 'predictive' return "
+                         "before the bar has closed (look-ahead)")
+    convention, latency_bars, missing_bars = None, None, 0
 
     if args.mode == "bars":
         if args.source == "aperiodic":
@@ -321,14 +367,23 @@ def main(argv=None) -> int:
             df = flow.merge(ohlcv[["time", "close", "volume", "volume_notional"]], on="time", how="inner")
             interval = qsio.FREE_SAMPLES[args.sample]["interval"]
             prov += " + ohlcv close (taker_buy/sell_volume are quote notional, USDT)"
+            tcol = "time"
         else:
             df, prov = qsio.load_from_args(args)
-            interval = args.interval or "1m"
+            tcol = args.time_col if args.time_col in df.columns else None
+            if tcol is None and args.interval is None:
+                raise SystemExit(f"bars: no time column '{args.time_col}'; pass --time-col (or --interval)")
+            interval = args.interval or infer_interval(df[tcol])
         price_col = args.price_col or "close"
+        if (args.sell_col not in df.columns and args.buy_col in df.columns and "volume" in df.columns):
+            df[args.sell_col] = df["volume"] - df[args.buy_col]
+            print(f"note: no '{args.sell_col}': taker sell = volume - {args.buy_col} (Binance klines). "
+                  "Both must be in the same unit", file=sys.stderr)
         for c in (args.buy_col, args.sell_col, price_col):
             pick(df, [c], c)
-        bars = bar_bars(df, price_col, interval, latency, horizons)
+        bars = bar_bars(df, price_col, interval, latency, horizons, time_col=tcol)
         latency_bars = bars.attrs["latency_bars"]
+        missing_bars = bars.attrs["missing_bars"]
         bars = add_flow_features(bars, args.buy_col, args.sell_col, args.depth_window)
         feature = args.feature or "imbalance"
         drop_empty = False
@@ -353,6 +408,11 @@ def main(argv=None) -> int:
             quotes = load_events(args.quotes, args.quotes_time_col or args.time_col)
             bp = pick(quotes, ["bid_px", "bid_price"], "bid price")
             apx = pick(quotes, ["ask_px", "ask_price"], "ask price")
+            qb, qa = quotes[bp].astype("float64"), quotes[apx].astype("float64")
+            badq = qb.isna() | qa.isna() | (qb <= 0) | (qb > qa)
+            if badq.any():
+                print(f"note: dropped {int(badq.sum())} quotes with a missing side or bid > ask", file=sys.stderr)
+                quotes = quotes[~badq].reset_index(drop=True)
             quotes["_mid"] = (quotes[bp] + quotes[apx]) / 2
         sign = sign_trades(tr, convention, side_col, price_col, quotes)
         size = tr[size_col].astype("float64").to_numpy() * args.contract_value
@@ -399,7 +459,8 @@ def main(argv=None) -> int:
                          f"{[c for c in ('ofi', 'ofi_norm', 'imbalance', 'net', 'net_norm') if c in bars.columns]}")
     res = analyse(bars, feature, horizons, drop_empty)
     res.update({"mode": args.mode, "interval": interval, "latency": args.latency,
-                "latency_bars": latency_bars, "side_convention": convention, "data": prov})
+                "latency_bars": latency_bars, "missing_bars": missing_bars, "side_convention": convention,
+                "data": prov})
     print(render(res, prov, args.mode, convention, args.latency, interval, latency_bars))
     if args.json:
         with open(args.json, "w") as fh:

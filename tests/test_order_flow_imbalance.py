@@ -276,3 +276,69 @@ def test_binance_full_day_m_flag_tick_rule_and_bvc():
           f"with m on {acc:.1%} of trades ({acc_v:.1%} of volume); BVC on 1m bars gets the sign of "
           f"the imbalance right on {bvc_sign:.1%} of {int(v.sum())} bars, mean abs error in buy share "
           f"{bvc_mae:.3f}")
+
+
+# ---------------------------------------------------------------- input checks (regressions)
+def test_negative_latency_and_zero_horizon_rejected(tmp_path):
+    p = tmp_path / "t.parquet"
+    _impact_market(n_bars=40).to_parquet(p)
+    base = ["trades", "--input", str(p), "--time-col", "ts_event", "--side-col", "m", "--side-convention", "binance-m"]
+    with pytest.raises(SystemExit, match="look-ahead"):
+        ofi.main(base + ["--latency=-30s"])
+    with pytest.raises(SystemExit, match="horizons"):
+        ofi.main(base + ["--horizons", "0,1"])
+
+
+def _kline_bars(n=400, seed=1):
+    """Binance-kline-shaped bars: open_time in ms, volume and taker_buy_volume only (no sell column)."""
+    rng = np.random.default_rng(seed)
+    vol = rng.uniform(50, 150, n)
+    buy = vol * rng.uniform(0.2, 0.8, n)
+    close = 50000 * np.exp(np.cumsum(4e-4 * (2 * buy - vol) / vol + rng.normal(0, 1e-4, n)))
+    return pd.DataFrame({"open_time": 1746057600000 + 300000 * np.arange(n), "close": close,
+                         "volume": vol, "taker_buy_volume": buy})
+
+
+def test_bars_mode_kline_columns_interval_and_gaps(tmp_path, capsys):
+    """Bars with a missing stretch: no return may span the gap (it is not a one-bar return), the
+    interval comes from the data, and taker sell is volume - taker buy when no sell column exists."""
+    k = _kline_bars()
+    k.loc[200, "close"] = k.loc[200, "close"] * 1.05            # a jump inside a stretch we delete
+    gap = k.drop(index=range(195, 205)).reset_index(drop=True)
+    p = tmp_path / "k.csv"
+    gap.to_csv(p, index=False)
+    out = tmp_path / "r.json"
+    ofi.main(["bars", "--input", str(p), "--time-col", "open_time", "--horizons", "1",
+              "--json", str(out), "--bars-out", str(tmp_path / "b.csv")])
+    r = json.loads(out.read_text())
+    err = capsys.readouterr().err
+    assert r["interval"] == "5m" and r["missing_bars"] == 10 and "volume - taker_buy_volume" in err
+    b = pd.read_csv(tmp_path / "b.csv")
+    assert len(b) == 400 and b["ret"].iloc[205] != b["ret"].iloc[205]          # NaN after the gap
+    assert b["fwd_1"].iloc[194] != b["fwd_1"].iloc[194]                         # NaN before it
+    assert r["contemporaneous"]["n"] == 400 - 1 - 10 - 1 and r["side_check"] == "ok"
+    with pytest.raises(SystemExit, match="grid"):
+        ofi.main(["bars", "--input", str(p), "--time-col", "open_time", "--interval", "1m"])
+
+
+def test_side_check_needs_significance_and_inputs_are_read_carefully(tmp_path, capsys):
+    rng = np.random.default_rng(0)
+    t0 = pd.Timestamp("2025-05-01", tz="UTC")
+    n = 4000
+    noise = pd.DataFrame({"ts": [(t0 + pd.Timedelta(seconds=3 * i)).timestamp() + 0.5 for i in range(n)],
+                          "price": 100 * np.exp(np.cumsum(rng.normal(0, 1e-4, n))),
+                          "size": rng.uniform(0.1, 1, n), "side": rng.choice(["buy", "sell", "unknown"], n,
+                                                                             p=[0.45, 0.45, 0.1])})
+    p = tmp_path / "noise.csv"
+    noise.to_csv(p, index=False)
+    out = tmp_path / "r.json"
+    ofi.main(["trades", "--input", str(p), "--time-col", "ts", "--side-convention", "taker",
+              "--interval", "1m", "--horizons", "1", "--json", str(out)])
+    r = json.loads(out.read_text())
+    cap = capsys.readouterr()
+    assert abs(r["contemporaneous"]["t"]) < 3 and r["side_check"] == "inconclusive"
+    assert "inconclusive" in cap.out and "have side ['unknown']" in cap.err
+    ts = ofi.parse_time(pd.Series([1746057600.5], name="ts"))                 # float epoch keeps .5 s
+    assert ts.iloc[0] == pd.Timestamp("2025-05-01 00:00:00.5", tz="UTC")
+    df = pd.DataFrame({"m": [1.0, 0.0], "price": [1.0, 1.0]})                # m read back as floats
+    assert ofi.sign_trades(df, "binance-m", "m", "price").tolist() == [-1.0, 1.0]

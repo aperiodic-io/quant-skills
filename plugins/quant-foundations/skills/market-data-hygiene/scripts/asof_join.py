@@ -27,18 +27,28 @@ EVENT_TIME = ["ts_recv", "local_timestamp", "ts_event", "exchange_timestamp", "t
 
 
 def known_at(df: pd.DataFrame, interval: str | None = None, time_col: str | None = None) -> pd.Series:
-    """When each row became known. Bars: time + interval. Events: receipt time if present."""
+    """When each row became known. Bars: time + interval. Events: receipt time if present.
+
+    A `time` column with no interval is refused unless named explicitly: in this repository `time`
+    is a bar OPEN, and reading it as the moment the bar was known is the leak this module prevents.
+    """
     if interval:
         c = time_col or ("time" if "time" in df.columns else "ts")
-        return pd.to_datetime(df[c], utc=True) + qsio.interval_timedelta(interval)
+        if c not in df.columns:
+            raise ValueError(f"no time column '{c}' (columns: {list(df.columns)[:12]}); pass time_col")
+        return qsio.to_utc(df[c], name=c) + qsio.interval_timedelta(interval)
     c = time_col or next((x for x in EVENT_TIME if x in df.columns), None)
     if c is None:
         raise ValueError(f"no time column among {EVENT_TIME}; pass time_col")
-    return pd.to_datetime(df[c], utc=True)
+    if c == "time" and time_col is None:
+        raise ValueError("this table's time column is `time`, which is a bar OPEN: pass its interval "
+                         "(known at time + interval), or time_col='time' (--*-time time) if it really "
+                         "is the moment each row became known")
+    return qsio.to_utc(df[c], name=c)  # numeric epochs by magnitude, not as nanoseconds
 
 
 def _utc_index(s) -> pd.DatetimeIndex:
-    return pd.DatetimeIndex(pd.to_datetime(s, utc=True)).as_unit("ns")
+    return pd.DatetimeIndex(qsio.to_utc(pd.Series(s).reset_index(drop=True))).as_unit("ns")
 
 
 def asof_join(left: pd.DataFrame, right: pd.DataFrame, *, left_known: pd.Series, right_known: pd.Series,
@@ -50,6 +60,14 @@ def asof_join(left: pd.DataFrame, right: pd.DataFrame, *, left_known: pd.Series,
     looks forward, never 'nearest'. Rows with nothing known yet (or older than tolerance) get NaN.
     """
     lat = pd.Timedelta(latency)
+    if by and (by not in left.columns or by not in right.columns):
+        raise ValueError(f"--by '{by}' must be a column of both tables")
+    for side, k in (("left", left_known), ("right", right_known)):
+        if len(k) != len(left if side == "left" else right):
+            raise ValueError(f"{side}_known has {len(k)} values for {len(left if side == 'left' else right)} rows")
+        if pd.isna(pd.Series(k)).any():
+            raise ValueError(f"{int(pd.isna(pd.Series(k)).sum())} {side} rows have no time; drop or fix "
+                             "them before joining")
     L = left.copy()
     L["_key"] = _utc_index(left_known) - lat  # an Index assigns by position, not by label
     L["_order"] = range(len(L))
@@ -91,10 +109,13 @@ def main(argv=None) -> int:
     a.add_argument("--out", required=True)
     x = a.parse_args(argv)
     left, right = _read(x.left), _read(x.right)
-    lk = known_at(left, x.left_interval, x.left_time)
-    rk = known_at(right, x.right_interval, x.right_time)
-    out = asof_join(left, right, left_known=lk, right_known=rk, by=x.by, latency=x.latency,
-                    tolerance=x.tolerance, allow_exact_matches=not x.no_exact)
+    try:
+        lk = known_at(left, x.left_interval, x.left_time)
+        rk = known_at(right, x.right_interval, x.right_time)
+        out = asof_join(left, right, left_known=lk, right_known=rk, by=x.by, latency=x.latency,
+                        tolerance=x.tolerance, allow_exact_matches=not x.no_exact)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     (out.to_parquet if x.out.endswith(".parquet") else out.to_csv)(x.out, index=False)
     matched = out["right_known_at"].notna()
     age = out.loc[matched, "asof_age"]

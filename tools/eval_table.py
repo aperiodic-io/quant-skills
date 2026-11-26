@@ -99,7 +99,8 @@ def table(cells: dict, meta: dict) -> str:
                 parts.append("not run")
                 continue
             s = summarise(rows)
-            note = f" ({len(s['worse'])} case worse)" if s["worse"] else ""
+            k = len(s["worse"])
+            note = f" ({k} case{'s' if k > 1 else ''} worse)" if k else ""
             if s["fired"] is not None:
                 note += f", fired {s['fired']}/{s['fired_of']}"
             parts.append(f"{s['with']:.2f} / {s['without']:.2f} ({s['delta']:+.2f}){note}")

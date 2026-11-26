@@ -52,6 +52,11 @@ class PurgedKFold:
         self.n_splits, self.embargo = n_splits, int(embargo)
         self.t1 = _times(t1)
         self.t0 = np.arange(len(self.t1)) if t0 is None else _times(t0)
+        for name, v in (("t1", self.t1), ("t0", self.t0)):
+            missing = int(pd.isna(v).sum())
+            if missing:  # NaN / NaT compares False, so such a label would never be purged
+                raise ValueError(f"{missing} samples have no {name} (NaN/NaT): drop the rows whose "
+                                 "label is not known yet")
         if len(self.t0) != len(self.t1):
             raise ValueError("t0 and t1 must have the same length")
         if (self.t0[1:] < self.t0[:-1]).any():
@@ -211,12 +216,27 @@ def main(argv=None) -> dict:
     else:
         if not args.input:
             raise SystemExit("pass --input samples.parquet (or --demo)")
-        df = qsio.load_table(args.input, time_col=args.time_col)
+        try:
+            df = qsio.load_table(args.input, time_col=args.time_col)
+        except (ValueError, FileNotFoundError) as e:
+            raise SystemExit(str(e)) from None
         n, has_time = len(df), args.time_col in df.columns
+        need = [c for c in ([args.t1_col] if args.t1_col else [])
+                + ([] if args.splits_only else (args.features or "").split(",") + [args.label]) if c]
+        missing = [c for c in need if c not in df.columns]
+        if missing:
+            raise SystemExit(f"no column(s) {missing} in {args.input}; columns are {list(df.columns)}. "
+                             "Pass --features, --label and --t1-col with names from the file")
         if args.t1_col:
             t1 = df[args.t1_col]
-            if t1.dtype.kind in "iu" or not has_time:  # label end as a row number
+            if t1.isna().any():
+                raise SystemExit(f"{int(t1.isna().sum())} rows have no '{args.t1_col}' (label end unknown): "
+                                 "drop them; an unknown label end cannot be purged")
+            if t1.dtype.kind in "iu":  # label end as a row number
                 t0, t1 = np.arange(n), t1.to_numpy(dtype="int64")
+            elif not has_time:
+                raise SystemExit(f"'{args.t1_col}' is not a row number, so it needs the label start too: "
+                                 f"add a '{args.time_col}' column (or name it with --time-col)")
             else:
                 t0, t1 = _times(df[args.time_col]), _times(t1)
         elif args.horizon is not None:
@@ -230,7 +250,11 @@ def main(argv=None) -> dict:
                 raise SystemExit("pass --features f1,f2,... (or --splits-only)")
             cols = args.features.split(",")
             X, y = df[cols].to_numpy(dtype=float), df[args.label].to_numpy()
-    span = label_span_rows(t0, t1)
+    try:
+        span = label_span_rows(t0, t1)
+        PurgedKFold(args.folds, t1=t1, t0=t0)
+    except (ValueError, TypeError) as e:
+        raise SystemExit(f"cannot build the folds: {e}") from None
     emb = span if args.embargo is None else args.embargo
     res: dict = {"label_span_rows": span, "embargo": emb, "folds": args.folds}
     if args.splits_only:

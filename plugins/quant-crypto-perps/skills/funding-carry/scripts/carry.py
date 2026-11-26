@@ -48,6 +48,14 @@ def load_settlements(path: str, venue: str, start: str | None = None,
     if tcol is None or rcol is None:
         raise SystemExit(f"{path}: need a settlement time column (one of {sf.TIME_NAMES}) and a "
                          f"rate column (one of {sf.RATE_NAMES}); found {list(raw.columns)}")
+    ucol = sf.first_col(raw, sf.UPDATE_NAMES)
+    if ucol:
+        raise SystemExit(f"{path} has '{ucol}': these are running-estimate bars, not settlements. "
+                         "Rebuild the settled rates first: settled_funding.py --input "
+                         f"{path} --out settled.csv, then pass settled.csv here.")
+    if rcol in ("fundingRate", "realizedRate") and "realizedRate" in raw.columns:
+        notes.append(f"rate from column '{rcol}' (OKX: realizedRate is what was charged, "
+                     "fundingRate the forecast)")
     df = pd.DataFrame({"settle_ts": sf.parse_time(raw[tcol]).dt.round("1min"),
                        "rate": pd.to_numeric(raw[rcol], errors="coerce").astype(float)})
     pcol = sf.first_col(raw, PRICE_NAMES)
@@ -60,6 +68,11 @@ def load_settlements(path: str, venue: str, start: str | None = None,
     df = df.sort_values("settle_ts").reset_index(drop=True)
     if df["settle_ts"].duplicated().any():
         raise SystemExit(f"{path}: duplicated settlement times; de-duplicate deliberately first")
+    min_gap_h = df["settle_ts"].diff().dt.total_seconds().div(3600).min()
+    if min_gap_h < 0.5:
+        raise SystemExit(f"{path}: rows {min_gap_h * 60:.0f} minutes apart, but venues settle at most "
+                         "hourly: this looks like a bar series of running estimates. Rebuild the "
+                         "settlements with settled_funding.py first.")
     if icol:
         df["interval_h"] = df.pop("_i")
         notes.append(f"interval per settlement from column '{icol}'")
@@ -69,7 +82,9 @@ def load_settlements(path: str, venue: str, start: str | None = None,
         df["interval_h"] = sf.infer_interval_h(df["settle_ts"], default_h)
         counts = df["interval_h"].value_counts().sort_index().to_dict()
         notes.append("no interval column: interval of each settlement inferred from the gap to the "
-                     f"previous one (h: count) {{{', '.join(f'{k:g}: {v}' for k, v in counts.items())}}}")
+                     f"previous one (h: count) {{{', '.join(f'{k:g}: {v}' for k, v in counts.items())}}}"
+                     f", capped at {default_h:g}h ({venue}'s longest): a longer gap is a missing "
+                     "settlement")
     if df["rate"].isna().any():
         notes.append(f"{int(df['rate'].isna().sum())} rows have no rate and are dropped")
         df = df.dropna(subset=["rate"])
@@ -111,7 +126,8 @@ def ledger(df: pd.DataFrame, side: str, notional: float | None = None,
         "payment_total": float(out["payment"].sum()) if out["notional"].notna().all() else None,
         "apr_simple": total * HOURS_PER_YEAR / hours if hours else None,
         "apr_compounded": float(np.prod(1 + out["side_rate"]) ** (HOURS_PER_YEAR / hours) - 1) if hours else None,
-        "mean_rate_per_hour": float((out["rate"] / out["interval_h"]).mean()) if len(out) else None,
+        # time-weighted: each settlement counts for the hours it covers (sum / hours), not 1/n
+        "mean_rate_per_hour": float(out["rate"].sum() / hours) if hours else None,
         "share_positive_rates": float((out["rate"] > 0).mean()) if len(out) else None,
         "naive_x3x365_apr": -s * mean_rate * 3 * 365,
     }
@@ -132,7 +148,12 @@ def quote(quotes: list[str]) -> list[dict]:
         m = re.fullmatch(r"\s*([^=]+)=([^@]+)@([0-9.]+)\s*", q)
         if not m:
             raise SystemExit(f"--quote '{q}': write NAME=RATE@HOURS, e.g. binance=0.01%@8")
-        r, h = parse_rate(m.group(2)), float(m.group(3))
+        try:
+            r, h = parse_rate(m.group(2)), float(m.group(3))
+        except ValueError:
+            raise SystemExit(f"--quote '{q}': RATE must be a number or a percentage, e.g. 0.01%")
+        if h <= 0:
+            raise SystemExit(f"--quote '{q}': the interval in hours must be positive")
         rows.append({"name": m.group(1), "rate": r, "interval_h": h, "per_hour": r / h,
                      "per_8h": r / h * 8, "apr_simple": r / h * HOURS_PER_YEAR})
     return rows
@@ -221,6 +242,9 @@ def main(argv: list[str] | None = None) -> int:
         else:
             funding, notes = args.funding_received, []
             days = args.days or 0.0
+            if args.spot_financing_apr and not days:
+                raise SystemExit("--spot-financing-apr needs the holding period: pass --days "
+                                 "(or --funding-input, which sets it)")
         r = basis_trade(args.qty, args.spot_entry, args.spot_exit, args.perp_entry, args.perp_exit,
                         funding, args.fee_bps, args.spot_financing_apr, days)
         print("## Cash-and-carry (long spot, short perp)\n")
@@ -242,7 +266,7 @@ def main(argv: list[str] | None = None) -> int:
         bars, prov = qsio.load_from_args(args, dataset="funding")
         bar = pd.Timedelta(bars["time"].diff().median())
         sched = sf.fixed_schedule(bars["time"].iloc[0], bars["time"].iloc[-1] + bar,
-                                  sf.DEFAULT_INTERVAL_H[args.venue])
+                                  sf.DEFAULT_INTERVAL_H[args.venue], inclusive="both")
         m = sf.rebuild(bars, sched, bar, "time", "funding_rate")
         df = m[m["status"] != "missing"][["settle_ts", "rate", "interval_h"]].reset_index(drop=True)
         notes = ["settlements rebuilt from the running estimate (the bar ending at each "
@@ -259,6 +283,11 @@ def main(argv: list[str] | None = None) -> int:
         prov = f"your file {args.input}"
     if df.empty:
         raise SystemExit("no settlements in the window; check --start/--end and the time column")
+    if args.qty is not None and "notional_price" not in df.columns:
+        if args.notional is None:
+            raise SystemExit(f"--qty needs a mark/oracle price column (one of {PRICE_NAMES}) to "
+                             "value each payment; the file has none. Pass --notional instead.")
+        notes.append("no mark/oracle column: --qty ignored, constant --notional used")
     led, res = ledger(df, args.side, args.notional, args.qty)
     print(f"## Funding carry, {args.side} side\n")
     print(f"- Data: {prov}. Sign: positive rate = longs pay shorts.")

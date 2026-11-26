@@ -32,7 +32,7 @@ be reconciled.
 
 | Input | Columns | Notes |
 |---|---|---|
-| bars (`--input`) | `time`, `open`, `high`, `low`, `close` | `time` = bar open, UTC (left-labelled); optional `volume_notional` or `volume` (capacity), a spread column in bp (`--spread-col`) |
+| bars (`--input`) | `time`, `open`, `high`, `low`, `close` | `time` = bar open, UTC (left-labelled; ISO text or epoch s/ms/us/ns); optional `volume_notional` or `volume` (capacity), a spread column in bp (`--spread-col`) |
 | targets (`--positions` or a column of `--input`) | `time`, the target (`--pos-col`) | units or contracts (`--sizing units`), or a weight of capital (`fixed-notional`, `compound`) |
 | backtest output (`--results`) | `time`, `pnl` | optional `gross`, `fee` (a positive cost), `funding` (signed: + received) |
 | settled funding (`--funding`) | `settle_ts`, `rate` | optional `mark`; or `--funding-bars` with running estimates (settled = the bar that ENDS at the settlement) |

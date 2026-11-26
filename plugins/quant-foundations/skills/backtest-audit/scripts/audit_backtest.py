@@ -58,10 +58,14 @@ def load_results(args, times: pd.Series) -> pd.DataFrame | None:
     """The backtest's own per-bar output, aligned to the bars. Costs positive, funding signed."""
     if not args.results:
         return None
-    res = qsio.load_table(args.results, time_col=args.time_col)
-    res = res.rename(columns={args.time_col: "time"}) if args.time_col != "time" else res
+    res = rp._one_symbol(rp._read_any(args.results), args, args.results)
+    rp._need(res, [args.time_col], args.results, "pass --time-col")
     if args.pnl_col not in res.columns:
         raise SystemExit(f"{args.results} has no '{args.pnl_col}' column; pass --pnl-col")
+    res[args.time_col] = rp.to_utc(res[args.time_col], args.results, args.time_col)
+    res = res.rename(columns={args.time_col: "time"}) if args.time_col != "time" else res
+    if res["time"].duplicated().any():
+        raise SystemExit(f"{args.results}: duplicated times; one row per bar")
     keep = {"time": "time", args.pnl_col: "net"}
     for flag, name in ((args.gross_col, "gross"), (args.fee_col, "fee"), (args.funding_col, "funding")):
         if flag in res.columns:
@@ -227,6 +231,10 @@ def c5_funding(args, led, user, funding, cap):
                          "is missing. " + ev
         return WARN, "no funding column in the backtest output; totals compared only. " + ev
     u = user["funding"].to_numpy(float)[held.values]
+    if np.abs(o).sum() == 0:
+        return (PASS if np.abs(u).sum() == 0 else WARN), \
+            ev + "; every held settlement had a zero rate" + ("" if np.abs(u).sum() == 0 else
+                                                              ", yet the backtest books funding there")
     if np.abs(u).sum() == 0:
         return FAIL, f"the backtest books no funding although positions are held at {n_held} " \
                      "settlements. " + ev
@@ -361,7 +369,8 @@ def c11_oos(args, led):
     r = rp.returns(led, "net_pnl", args.capital)
     iv = args.interval
     if args.oos_start:
-        cut = pd.Timestamp(args.oos_start, tz="UTC")
+        cut = pd.Timestamp(args.oos_start)
+        cut = cut.tz_localize("UTC") if cut.tzinfo is None else cut.tz_convert("UTC")
         ins, oos = r[led["time"] < cut], r[led["time"] >= cut]
         a, b = rp.sharpe(ins, iv), rp.sharpe(oos, iv)
         ev = f"net Sharpe in sample {rp.fmt(a)}, out of sample {rp.fmt(b)} (from {args.oos_start})"
@@ -380,7 +389,8 @@ def c12_data(args, bars):
     gaps = int((d > step).sum())
     missing = int(((d[d > step] / step) - 1).sum()) if gaps else 0
     o, h, l, c = (bars[k] for k in ("open", "high", "low", "close"))
-    bad = int(((l > o) | (l > c) | (h < o) | (h < c) | (l <= 0)).sum())
+    nan = bars[["open", "high", "low", "close"]].isna().any(axis=1)
+    bad = int(((l > o) | (l > c) | (h < o) | (h < c) | (l <= 0) | nan).sum())
     ev = f"{len(bars)} bars, {gaps} gaps ({missing} missing bars), {bad} bars with inconsistent OHLC"
     if bad:
         return FAIL, ev + "; fix the data first (market-data-hygiene)"
@@ -525,7 +535,10 @@ def main(argv=None) -> int:
     else:
         bars, target, funding, hs, prov = rp.load_inputs(args)
         user = load_results(args, bars["time"])
-    a = audit(args, bars, target, funding, hs, prov, user)
+    try:
+        a = audit(args, bars, target, funding, hs, prov, user)
+    except ValueError as exc:  # e.g. a settlement inside a gap: say what to fix, no traceback
+        raise SystemExit(str(exc)) from None
     print(markdown(a))
     if args.json:
         Path(args.json).write_text(json.dumps(a, indent=2, default=str))

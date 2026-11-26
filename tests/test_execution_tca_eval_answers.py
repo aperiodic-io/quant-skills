@@ -97,3 +97,59 @@ def test_aperiodic_bar_arrival_trap(tmp_path, capsys):
     for k, v in (("S1", wrong["S1"]), ("B1", wrong["B1"]), ("overall", look_ahead_overall),
                  ("overall", agg["simple_mean_total_bps"])):
         assert not pats[k].search(f'{{"{k}_bps": {v:.2f}}}'), (k, v)
+
+
+def test_bar_arrival_trap(tmp_path, capsys):
+    """execution-tca--bar-arrival: a 1m bar stamped 14:00 is known at 14:01, so the arrival price
+    at 14:00:30 is the 13:59 bar's close."""
+    case = "execution-tca--bar-arrival"
+    (tmp_path / "bars.csv").write_text(prompt_table(case, "bars.csv"))
+    (tmp_path / "fills.csv").write_text(prompt_table(case, "fills.csv"))
+    (tmp_path / "orders.csv").write_text("order_id,side,target_qty,arrival_ts\nP1,buy,5,2025-05-14T14:00:30Z\n")
+    tca.main(["analyse", "--fills", str(tmp_path / "fills.csv"), "--orders", str(tmp_path / "orders.csv"),
+              "--input", str(tmp_path / "bars.csv"), "--interval", "1m", "--json", str(tmp_path / "r.json")])
+    capsys.readouterr()
+    o = json.loads((tmp_path / "r.json").read_text())["orders"][0]
+    bars = pd.read_csv(io.StringIO(prompt_table(case, "bars.csv")))
+    avg = (2 * 94112.0 + 3 * 94130.0) / 5
+    right = (avg / 94005.0 - 1) * 1e4
+    wrong_close = (avg / bars.close[2] - 1) * 1e4
+    wrong_vwap = (avg / bars.vwap[2] - 1) * 1e4
+    print(f"bar-arrival: arrival {o['arrival_mid']:.0f}, avg {o['avg_px']:.1f}, IS {o['total_bps']:.3f} bps "
+          f"(independent {right:.3f}); 14:00 close {wrong_close:.2f}, 14:00 VWAP {wrong_vwap:.2f}")
+    assert o["arrival_mid"] == 94005.0 and round(o["avg_px"], 1) == 94122.8
+    assert abs(o["total_bps"] - right) < 1e-9 and round(right, 1) == 12.5
+    assert round(wrong_close, 1) == 4.5 and round(wrong_vwap, 1) == 8.3
+    text = (EVALS / case / "graders" / "number.md").read_text()
+    pat = re.compile(text.split("---", 2)[2].strip())
+    assert pat.search(f"{right:.2f} bps") and pat.search(f"{right:.1f} bps")
+    assert not pat.search(f"{wrong_close:.2f} bps") and not pat.search(f"{wrong_vwap:.2f} bps")
+
+
+def test_vwap_participation_trap(tmp_path, capsys):
+    """execution-tca--vwap-participation: 80% of window volume, VWAP matched by construction,
+    about 4.8 bps against the arrival mid. Run without end_ts, the window ends at the last fill
+    (10:08:00) and must still hold that fill's own print: 40 of 48, not 40 of 38."""
+    case = "execution-tca--vwap-participation"
+    for name in ("fills.csv", "tape.csv", "book.csv"):
+        (tmp_path / name).write_text(prompt_table(case, name))
+    res = {}
+    for label, end in (("end_ts", ",2025-05-14T10:10:00Z"), ("no end_ts", "")):
+        hdr = "order_id,side,target_qty,arrival_ts" + (",end_ts" if end else "")
+        (tmp_path / "orders.csv").write_text(f"{hdr}\nV1,buy,40,2025-05-14T10:00:00Z{end}\n")
+        tca.main(["analyse", "--fills", str(tmp_path / "fills.csv"), "--orders", str(tmp_path / "orders.csv"),
+                  "--quotes", str(tmp_path / "book.csv"), "--trades", str(tmp_path / "tape.csv"),
+                  "--json", str(tmp_path / "r.json")])
+        res[label] = json.loads((tmp_path / "r.json").read_text())["orders"][0]
+    capsys.readouterr()
+    tape = pd.read_csv(io.StringIO(prompt_table(case, "tape.csv")), parse_dates=["ts"])
+    vs_arrival = (94045.0 / 94000.0 - 1) * 1e4
+    for label, o in res.items():
+        w = tape if label == "end_ts" else tape[tape.ts <= pd.Timestamp("2025-05-14 10:08:00", tz="UTC")]
+        vwap = (w.price * w["size"]).sum() / w["size"].sum()
+        print(f"vwap-participation ({label}): participation {o['participation']:.1%} of "
+              f"{o['market_volume']:g}, vs VWAP {o['vs_vwap_bps']:.3f} bps, vs arrival {o['vs_arrival_bps']:.3f} bps")
+        assert o["arrival_mid"] == 94000.0 and o["participation"] == 40 / w["size"].sum()
+        assert abs(o["vwap"] - vwap) < 1e-9 and abs(o["vs_vwap_bps"]) < 0.25
+        assert abs(o["vs_arrival_bps"] - vs_arrival) < 1e-9 and round(vs_arrival, 1) == 4.8
+    assert res["end_ts"]["participation"] == 0.8 and res["no end_ts"]["market_volume"] == 48

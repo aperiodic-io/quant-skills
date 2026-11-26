@@ -28,7 +28,10 @@ same-bar R^2 a prediction. Run `scripts/ofi.py`; do not re-derive the signing or
   `m` / `is_buyer_maker`; Aperiodic raw trades, OKX and Bybit give the taker side.
 - **Quotes** (event level, for CKS OFI): `bid_px`, `bid_sz`, `ask_px`, `ask_sz` (Aperiodic raw
   `bid_price`, `bid_amount`, ... are accepted). Bar-level book metrics are not enough for OFI.
-- **Bars**: `time` (bar open, UTC), taker buy and taker sell volume, `close`.
+- **Bars**: `time` (bar open, UTC), taker buy and taker sell volume (`--buy-col`, `--sell-col`;
+  with no sell column, sell = `volume` - buy, as for Binance klines), `close`. The bar size is
+  read from the spacing unless `--interval` is given; missing bars stay empty, so no return
+  spans a gap.
 
 Use your own data: pass `--input trades.parquet` (or `quotes.parquet`, or bars) with the columns
 above; `--time-col` names the time column (integer epochs in s, ms, us or ns are detected). Or try
@@ -60,8 +63,9 @@ their sum equals `ohlcv.volume_notional` to 8.9e-08 on that sample.
    Add `--quotes quotes.parquet` to trades mode to measure returns on the mid instead of the last
    trade price (bid-ask bounce), and for `--side-convention lee-ready`.
 4. **Check the sign.** The contemporaneous slope of return on taker imbalance must be positive.
-   The script prints a WARNING when it is negative with t < -3: the convention is inverted. R^2
-   cannot catch this, because it is identical either way round.
+   The script prints a WARNING when it is negative with t < -3: the convention is inverted. With
+   |t| <= 3 it says "inconclusive": verify another way. R^2 cannot catch this, because it is
+   identical either way round.
 5. **Read the predictive rows, not the contemporaneous one.** A bar's flow is known at its close
    (`time + interval`); the predictive return starts at close + `--latency` and runs h bars.
    With bar data the latency is rounded up to whole bars. Use the timestamp you would actually

@@ -356,3 +356,110 @@ def test_demo_worked_example(capsys):
               f"on 100,000; fees {s['total_fee']:.2f}; spread {s['total_spread_cost']:.2f}; "
               f"break-even {a['breakeven']['breakeven_cost_bps_per_side']:.2f} bp per side; "
               f"one more bar of delay {a['delayed_one_bar_sharpe_gross']:.2f}")
+
+
+# ----------------------------------------------------------------------------- regressions
+def test_funding_on_weekly_bars_and_several_settlements_per_bar():
+    """Settlements are matched by search, not by rounding to an epoch grid: weekly bars that start
+    on a Monday used to raise 'settlement in a gap'. Each settlement pays at its own mark."""
+    wk = _bars([100, 110, 120], [110, 120, 130], start=pd.Timestamp("2025-01-06", tz="UTC"), freq="7D")
+    f = pd.DataFrame({"settle_ts": pd.to_datetime(["2025-01-14 08:00", "2025-01-20 00:00"], utc=True),
+                      "rate": [0.001, 0.002]})
+    led = rp.ledger(wk, [1, 1, 1], interval="1w", funding=f)
+    # bar 1 (Jan 13-20) holds 1 unit through both; no mark given, so its close (120) is the price
+    assert np.allclose(led["funding"], [0, -1 * 120 * (0.001 + 0.002), 0], atol=1e-12)
+    day = _bars([100, 100], [100, 100], freq="1D")
+    f3 = pd.DataFrame({"settle_ts": day["time"].iloc[1] + pd.to_timedelta(["8h", "16h", "24h"]),
+                       "rate": [0.001, 0.002, 0.003], "mark": [90.0, 100.0, 110.0]})
+    led = rp.ledger(day, [-2, -2], interval="1d", funding=f3)
+    assert abs(led["funding"].iloc[1] - 2 * (90 * 0.001 + 100 * 0.002 + 110 * 0.003)) < 1e-12
+    assert led.attrs["n_settlements"] == 3
+
+
+def test_compound_sizing_stops_when_the_account_is_gone():
+    """Compounding on negative equity used to open the OPPOSITE position (weight x negative equity)."""
+    bars = _bars([100] * 6, [100] * 6)
+    target = [1, -1, 1, -1, 1, -1]
+    led = rp.ledger(bars, target, interval="5m", sizing="compound", capital=100.0, fee_bps=6000)
+    q = led["position"].to_numpy()
+    eff = np.concatenate([[0], target[:-1]])
+    assert (q * eff >= 0).all(), q            # never against the target
+    assert (q[3:] == 0).all()                 # 60% per side: gone after the first flip
+
+
+def test_drawdown_counts_from_the_starting_capital():
+    """A loss in the first bar is a drawdown from the capital, not from the first bar's equity."""
+    bars = _bars([100, 95, 95], [90, 95, 95])
+    led = rp.ledger(bars, [1, 1, 1], interval="5m", execution="signal-open", sizing="fixed-notional",
+                    capital=100.0)
+    assert abs(rp.summarize(led, 100.0)["max_drawdown_net"] - (-0.10)) < 1e-12
+
+
+def test_short_liquidation_uses_the_bar_high():
+    L, mmr = 10.0, 0.005
+    p_liq = 100.0 * (1 + 1 / L) / (1 + mmr)  # isolated short: entry x (1 + 1/L) / (1 + mmr)
+    for hi, hit in ((p_liq - 1e-9, False), (p_liq + 1e-9, True)):
+        bars = _bars([100, 100], [100, 100], h=[100, hi], l=[100, 100])
+        led = rp.ledger(bars, [-L, -L], interval="5m", execution="signal-open", sizing="fixed-notional",
+                        capital=1.0)
+        r = lc.check(bars, led, 1.0, mmr)
+        assert r["liquidated"] is hit
+        if hit:
+            assert abs(r["liquidation_price"] - p_liq) < 1e-9 and not r["close_crossed"]
+
+
+def test_zero_rate_settlements_are_not_missing_funding(tmp_path, market):
+    bars, funding, target = market
+    zero = funding.assign(rate=0.0)
+    a = _write(tmp_path, bars, target, zero, _user_backtest(bars, target, zero), CLEAN_FLAGS)
+    assert _status(a, 5) == "PASS", a["checks"][4]
+
+
+def test_epoch_millisecond_times_are_read_as_milliseconds(tmp_path):
+    """pandas reads integer times as nanoseconds: epoch-ms bars landed in 1970 and every funding
+    settlement silently fell outside them."""
+    bars, funding = _random_perp(n=400)
+    ms = lambda t: (t - pd.Timestamp(0, tz="UTC")) // pd.Timedelta("1ms")
+    bars.assign(time=ms(bars["time"]), target=1.0).to_csv(tmp_path / "b.csv", index=False)
+    funding.assign(settle_ts=ms(funding["settle_ts"])).to_csv(tmp_path / "f.csv", index=False)
+    rp.main(["--input", str(tmp_path / "b.csv"), "--pos-col", "target", "--interval", "5m",
+             "--funding", str(tmp_path / "f.csv"), "--ledger", str(tmp_path / "l.csv"),
+             "--json", str(tmp_path / "s.json")])
+    s = json.loads((tmp_path / "s.json").read_text())
+    assert s["settlements"] == s["settlements_held"] == len(funding) == 4
+    assert pd.read_csv(tmp_path / "l.csv")["time"].iloc[0].startswith("2025-01-01 00:00:00")
+
+
+@pytest.mark.parametrize("break_it, message", [
+    (lambda d: d["bars"].drop(columns="close"), "close"),
+    (lambda d: d["bars"].assign(close=[np.nan] + [101.0] * 3), "missing open/high/low/close"),
+    (lambda d: d["funding"].rename(columns={"settle_ts": "settle_time_utc", "rate": "funding_rate"}),
+     "settle_ts"),
+    (lambda d: d["positions"].assign(time=d["positions"]["time"] + pd.Timedelta("1min")),
+     "no time matches"),
+])
+def test_bad_inputs_fail_with_a_message(tmp_path, break_it, message):
+    bars = _bars([100, 101, 102, 103], [101, 102, 103, 104])
+    d = dict(bars=bars, funding=HAND_FUNDING.copy(),
+             positions=pd.DataFrame({"time": bars["time"], "target": [1, 1, 0, 0]}))
+    which = "bars" if message in ("close", "missing open/high/low/close") else \
+        "funding" if message == "settle_ts" else "positions"
+    d[which] = break_it(d)
+    for k, v in d.items():
+        v.to_csv(tmp_path / f"{k}.csv", index=False)
+    with pytest.raises(SystemExit) as e:
+        rp.main(["--input", str(tmp_path / "bars.csv"), "--positions", str(tmp_path / "positions.csv"),
+                 "--pos-col", "target", "--interval", "5m", "--funding", str(tmp_path / "funding.csv")])
+    assert message in str(e.value), e.value
+
+
+def test_settlement_in_a_gap_fails_with_a_message(tmp_path):
+    bars = _bars([100] * 6, [100] * 6).drop(index=[3]).assign(target=1.0)   # the 00:15 bar is missing
+    bars.to_csv(tmp_path / "b.csv", index=False)
+    pd.DataFrame({"settle_ts": [T0 + pd.Timedelta("20min")], "rate": [1e-4]}).to_csv(tmp_path / "f.csv", index=False)
+    argv = ["--input", str(tmp_path / "b.csv"), "--pos-col", "target", "--interval", "5m",
+            "--funding", str(tmp_path / "f.csv")]
+    for main in (rp.main, cs.main, ab.main):
+        with pytest.raises(SystemExit) as e:
+            main(argv)
+        assert "gap" in str(e.value)
