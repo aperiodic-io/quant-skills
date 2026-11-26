@@ -51,9 +51,11 @@ so it reads your own panel only.
    python3 scripts/vol_target.py --input bars.parquet --interval 1h --target 0.20 \
      --halflife 7d --max-leverage 2 --band 0.1 --cost-bps 5 --json vt.json
    ```
-   w_t = min(target / sqrt(periods a year) / sigma_{t-1}, cap). Check the realised vol against
-   the target, the share of bars at the cap, the cost drag, and the worst bar at the cap against
-   the liquidation distance of a perp at that leverage.
+   w_t = min(target / sqrt(periods a year) / sigma_{t-1}, cap). The default estimator is an
+   EWMA; when the user names another, use theirs, still ending at t-1 (a 30-bar rolling standard
+   deviation: `--window 30`). `--interval` must match the bar spacing (the script checks). Check
+   the realised vol against the target, the share of bars at the cap, the cost drag, and the
+   worst bar at the cap against the liquidation distance of a perp at that leverage.
 4. **Allocation weights**, with the HRP variant named:
    ```bash
    python3 scripts/allocate.py --input returns.parquet --interval 1h --compare-skfolio

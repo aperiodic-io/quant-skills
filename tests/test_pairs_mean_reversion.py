@@ -7,6 +7,7 @@ printed numbers that SKILL.md quotes.
 """
 from __future__ import annotations
 
+import importlib
 import warnings
 
 import numpy as np
@@ -19,14 +20,12 @@ import coint_test as ct
 import half_life as hl
 import spread_backtest as sb
 
-warnings.filterwarnings("ignore")
-
 
 def test_adf_critical_values_on_residuals_double_false_positives():
     """1.13: 1000 pairs of independent random walks, n = 500."""
     rng = np.random.default_rng(0)
     cv = coint(np.cumsum(rng.normal(size=500)), np.cumsum(rng.normal(size=500)))[2]
-    adf_cv = adfuller(np.cumsum(rng.normal(size=500)))[4]["5%"]   # same draws as the original script
+    adf_cv = adfuller(np.cumsum(rng.normal(size=500)), **ct.ADF_KW)[4]["5%"]   # same draws as the original script
     rej_naive = rej_eg = 0
     for _ in range(1000):
         x = np.cumsum(rng.normal(size=500))
@@ -61,6 +60,7 @@ def test_ar1_half_life_bias_and_kendall_correction():
     assert naive == pytest.approx(10.6, abs=0.5)                       # 21% too short
     assert round(naive / true - 1, 2) == -0.22 or round(naive / true - 1, 2) == -0.21
     assert abs(corr / true - 1) < 0.10                                 # corrected within 10%
+    assert round(corr, 1) == 14.0                                      # the number SKILL.md quotes
 
 
 def test_argument_order_changes_the_answer():
@@ -103,7 +103,7 @@ def test_screen_reports_n_and_bh_kills_chance_pairs():
     tab = ct.screen(df, list(df.columns), 0.05, 1, None)
     raw, bh = int((tab["p_pair"] < 0.05).sum()), int((tab["p_bh"] < 0.05).sum())
     print("30 independent walks: pairs", len(tab), "raw rejections", raw, "after BH", bh)
-    assert len(tab) == 435 and raw > 0 and bh == 0
+    assert len(tab) == 435 and raw == 8 and bh == 0                  # SKILL.md: 8 raw, 0 after BH
 
 
 def test_planted_pair_recovers_beta_and_half_life():
@@ -140,6 +140,8 @@ def test_full_sample_hedge_ratio_manufactures_a_sharpe():
           f"(positive in {np.mean(np.array(full) > 0):.1%})", "| trailing", round(np.mean(trail), 2))
     assert np.mean(full) > 2.5 and np.mean(np.array(full) > 0) > 0.9
     assert abs(np.mean(trail)) < 0.6
+    assert round(np.mean(full), 1) == 3.2 and np.mean(np.array(full) > 0) == 0.975   # SKILL.md
+    assert round(np.mean(trail), 2) == -0.25
 
 
 def test_no_look_ahead_truncation_and_next_bar_fill():
@@ -162,6 +164,70 @@ def test_fees_are_charged_on_both_legs():
     traded = gross["h_a"].diff().abs().fillna(0).sum() + gross["h_b"].diff().abs().fillna(0).sum()
     assert net["cost"].sum() == pytest.approx(10 / 1e4 * traded)
     assert gross["h_b"].diff().abs().sum() > 0                               # leg b trades too
+
+
+def test_no_global_warning_filter_and_no_statsmodels_future_warning():
+    """coint_test used to install a process-wide 'ignore FutureWarning' filter on import and hid
+    the adfuller result_object notice; now it asks for the tuple explicitly."""
+    with warnings.catch_warnings():
+        warnings.resetwarnings()
+        importlib.reload(ct)
+        assert not any(f[0] == "ignore" and f[2] in (FutureWarning, Warning) for f in warnings.filters)
+        warnings.simplefilter("error")
+        rng = np.random.default_rng(1)
+        x, y = np.cumsum(rng.normal(size=300)), np.cumsum(rng.normal(size=300))
+        ct.naive_adf_on_residuals(y, x)
+        ct.pair_report(y, x, 0.05, None, "aic")
+        ct.johansen(np.c_[y, x])                                      # ComplexWarning handled inside
+
+
+def _csv(tmp_path, name, **cols):
+    n = len(next(iter(cols.values())))
+    df = pd.DataFrame({"time": pd.date_range("2026-01-01", periods=n, freq="1h", tz="UTC"), **cols})
+    p = tmp_path / name
+    df.to_csv(p, index=False)
+    return str(p)
+
+
+def test_cli_inputs_fail_with_a_message(tmp_path):
+    rng = np.random.default_rng(0)
+    a, b = 100 * np.exp(np.cumsum(rng.normal(0, .01, 300))), 50 * np.exp(np.cumsum(rng.normal(0, .01, 300)))
+    good, tiny = _csv(tmp_path, "g.csv", A=a, B=b), _csv(tmp_path, "t.csv", A=a[:5], B=b[:5])
+    flat = _csv(tmp_path, "f.csv", A=a, B=np.full(300, 5.0))
+    notime = tmp_path / "n.csv"
+    pd.DataFrame({"A": a, "B": b}).to_csv(notime, index=False)
+    cases = [
+        (ct.main, ["--input", good, "--a", "A"], "both --a and --b"),
+        (ct.main, ["--input", good, "--cols", "A"], "at least two"),
+        (ct.main, ["--input", tiny, "--a", "A", "--b", "B"], "at least 20"),
+        (ct.main, ["--input", flat, "--a", "A", "--b", "B"], "constant"),
+        (hl.main, ["--input", good, "--a", "A", "--b", "Q"], "not found"),
+        (hl.main, ["--input", str(notime), "--col", "A", "--formation-end", "2026-01-05"], "time column"),
+        (hl.main, ["--input", tiny, "--col", "A"], "too few"),
+        (hl.main, ["--input", flat, "--col", "B"], "constant"),
+        (sb.main, ["--input", str(notime), "--a", "A", "--b", "B", "--window", "50"], "time column"),
+        (sb.main, ["--input", tiny, "--a", "A", "--b", "B", "--window", "50"], "--window"),
+    ]
+    for fn, argv, msg in cases:
+        with pytest.raises(SystemExit) as e:
+            fn(argv)
+        assert msg in str(e.value), (argv, e.value)
+
+
+def test_bootstrap_interval_keeps_infinite_half_lives():
+    """Replications that do not mean-revert have an infinite half-life; the interval used to come
+    back NaN (numpy interpolates inf - inf)."""
+    lo, hi = hl.bootstrap_interval(0.99, 1.0, 60, reps=300, seed=0)
+    assert np.isfinite(lo) and hi == np.inf
+
+
+def test_backtest_calendar_flag(tmp_path, capsys):
+    a, b = _walks(4, 800)
+    p = tmp_path / "d.csv"
+    pd.DataFrame({"time": a.index, "A": a.values, "B": b.values}).to_csv(p, index=False)
+    sb.main(["--input", str(p), "--a", "A", "--b", "B", "--window", "200", "--interval", "1d",
+             "--calendar", "equity"])
+    assert "252 bars a year (equity)" in capsys.readouterr().out
 
 
 @pytest.mark.network

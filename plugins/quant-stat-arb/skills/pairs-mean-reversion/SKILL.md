@@ -49,7 +49,7 @@ The scripts are in this skill's `scripts/` folder.
    ```
    It runs statsmodels `coint` (Engle-Granger with MacKinnon (2010) p-values) as A on B and B on A.
    Call the pair cointegrated only if both directions reject; one direction is "fragile". Its
-   naive ADF line is there to show the wrong answer, not to use. Three or more series:
+   naive ADF line is there to show the wrong answer, not to use. Three to twelve series:
    `--cols A B C` runs Johansen (trace test).
 3. **Screening many candidates is multiple testing.** Test them all at once and report N:
    ```bash
@@ -72,8 +72,9 @@ The scripts are in this skill's `scripts/` folder.
    ```
    Hedge ratio and z-score come from the trailing window ending at each bar; a decision at a bar's
    close fills at the next bar's close; fees hit both legs. For perps add each leg's settled funding
-   (`--fund-a`, `--fund-b`; build them with `funding-carry`). `--hedge full-sample` exists only to
-   show how much look-ahead flatters the result.
+   (`--fund-a`, `--fund-b`; build them with `funding-carry`). Sharpe is annualised on 365 days;
+   pass `--calendar equity` for session-traded legs. `--hedge full-sample` exists only to show how
+   much look-ahead flatters the result.
 6. **Watch for a break.** Re-run step 2 on rolling windows of the trading period; a spread whose
    EG p-value rises or whose variance jumps has stopped being a pair.
 

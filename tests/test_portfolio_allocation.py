@@ -256,6 +256,89 @@ def test_cli_one_shot_and_rolling(tmp_path):
     assert set(json.loads(out.read_text())["rolling"]) == {"ivp", "erc", "hrp"}
 
 
+def test_halflife_parsing_has_no_pandas_deprecation():
+    """pd.Timedelta('7d') warns (pandas 3 deprecates lower-case 'd' and 'w'); parse_duration
+    upper-cases them. Bad input is a message, not a traceback."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert vol_target.halflife_bars("7d", "1h") == 168
+        assert vol_target.halflife_bars("2w", "1d") == 14
+        assert vol_target.halflife_bars("36h", "1h") == 36
+        assert vol_target.halflife_bars("1.5d", "1h") == 36
+    for bad in ("7x", "0d", "-1d"):
+        with pytest.raises(SystemExit):
+            vol_target.halflife_bars(bad, "1h")
+
+
+def test_vol_target_charges_the_first_position():
+    """The move from flat to the first weight is a trade; it used to cost nothing."""
+    r = garch_path(n=3000, seed=9)
+    res = vol_target.run(r, 0.2, 8760, 24, 10, 0, cost_bps=10)
+    w = res["weights"]
+    first = w.first_valid_index()
+    turn = w.fillna(0).diff().abs().fillna(0)
+    assert turn[first] == w[first] > 0
+    assert res["turnover_per_year"] == pytest.approx(turn.loc[res["scaled"].index].sum() / res["bars"] * 8760)
+    assert res["scaled"][first] == pytest.approx(w[first] * r[first] - w[first] * 10 / 1e4)
+
+
+def test_vol_target_cli_checks(tmp_path):
+    t = pd.date_range("2026-01-01", periods=500, freq="1h", tz="UTC")
+    p = tmp_path / "b.csv"
+    pd.DataFrame({"time": t, "close": 100 * np.exp(np.cumsum(np.random.default_rng(0).normal(0, .01, 500)))}
+                 ).to_csv(p, index=False)
+    for argv, msg in ((["--interval", "1d"], "apart"), (["--interval", "1h", "--ret-col", "ret"], "no 'ret'"),
+                      (["--interval", "1h", "--time-col", "ts"], "time column"),
+                      (["--interval", "1h", "--window", "1"], "--window")):
+        with pytest.raises(SystemExit) as e:
+            vol_target.main(["--input", str(p), "--target", "0.2"] + argv)
+        assert msg in str(e.value), (argv, e.value)
+
+
+def _panel(n=400, seed=10):
+    rng = np.random.default_rng(seed)
+    t = pd.date_range("2026-01-01", periods=n, freq="1h", tz="UTC")
+    return pd.DataFrame(rng.normal(0, 0.01, (n, 3)) * [1, 2, 3], index=t, columns=list("XYZ")).rename_axis("time")
+
+
+def test_long_panel_loads_and_matches_wide(tmp_path):
+    """A long (time, asset, ret) panel repeats each timestamp per asset; qsio.load_table rejects
+    that as duplicates, so the documented long format used to fail."""
+    wide = _panel()
+    pw, pl, pc = tmp_path / "w.csv", tmp_path / "l.csv", tmp_path / "c.csv"
+    wide.reset_index().to_csv(pw, index=False)
+    long = wide.stack().rename("ret").reset_index().rename(columns={"level_1": "asset"})
+    long.to_csv(pl, index=False)
+    px = (1 + wide).cumprod() * 100
+    px.stack().rename("close").reset_index().rename(columns={"level_1": "asset"}).to_csv(pc, index=False)
+    outs = []
+    for path in (pw, pl, pc):
+        o = tmp_path / "o.json"
+        allocate.main(["--input", str(path), "--interval", "1h", "--methods", "ivp,hrp", "--json", str(o)])
+        outs.append(json.loads(o.read_text()))
+    assert outs[0]["weights"] == outs[1]["weights"]
+    assert outs[2]["rows"] == outs[0]["rows"] - 1                      # prices: one return fewer
+    long.iloc[[0]].pipe(lambda d: pd.concat([long, d])).to_csv(pl, index=False)
+    with pytest.raises(SystemExit, match="duplicated"):
+        allocate.main(["--input", str(pl), "--interval", "1h"])
+
+
+def test_allocate_input_checks(tmp_path):
+    wide = _panel()
+    wide["Z"] = 0.0
+    p = tmp_path / "z.csv"
+    wide.reset_index().to_csv(p, index=False)
+    with pytest.raises(SystemExit, match="zero-variance"):
+        allocate.main(["--input", str(p), "--interval", "1h"])
+    R = _panel(300)
+    for lookback, every in ((300, 1), (1, 1), (100, 0)):
+        with pytest.raises(SystemExit, match="lookback"):
+            allocate.rolling(R, "hrp", lookback, every, "sample", "ldp2016", 0.0)
+    R.iloc[150:260, 0] = 0.0                                             # a stale asset in one window
+    with pytest.raises(SystemExit, match="zero variance"):
+        allocate.rolling(R, "ivp", 100, 10, "sample", "ldp2016", 0.0)
+
+
 @pytest.mark.network
 def test_vol_target_free_samples(tmp_path):
     out = tmp_path / "v.json"

@@ -179,15 +179,31 @@ def skfolio_default_hrp(ret: np.ndarray) -> np.ndarray | None:
 
 # ----------------------------------------------------------------------------- data
 def load_panel(args) -> tuple[pd.DataFrame, str]:
-    df, prov = qsio.load_from_args(args)
+    if not args.input:
+        raise SystemExit("pass --input your_panel.parquet (or .csv)")
     t = args.time_col
-    if {"asset", "ret"} <= set(df.columns) or {"asset", "close"} <= set(df.columns):
-        val = "ret" if "ret" in df.columns else "close"
-        df = df.pivot_table(index=t, columns="asset", values=val, aggfunc="last").sort_index()
+    # A long panel repeats each timestamp once per asset: load_table checks it per (time, asset).
+    try:
+        raw = qsio.load_table(args.input, time_col=t, keys=("asset",))
+    except (FileNotFoundError, ValueError) as exc:
+        raise SystemExit(f"error: {exc}") from None
+    prov = f"your file {args.input}"
+    if t not in raw.columns:
+        raise SystemExit(f"no time column '{t}' in {args.input}; pass --time-col. "
+                         f"Columns are {list(raw.columns)}")
+    prices = args.prices
+    if {"asset", "ret"} <= set(raw.columns) or {"asset", "close"} <= set(raw.columns):
+        val = "ret" if "ret" in raw.columns else "close"
+        if val == "close" and not prices:
+            print("note: long panel with 'close' and no 'ret': treating it as prices (simple returns)",
+                  file=sys.stderr)
+            prices = True
+        df = raw.pivot(index=t, columns="asset", values=val).sort_index()
     else:
-        df = df.set_index(t).sort_index()
-        df = df.select_dtypes("number")
-    if args.prices:
+        df = raw.set_index(t).select_dtypes("number")
+    if df.shape[1] < 2:
+        raise SystemExit(f"{df.shape[1]} numeric asset column(s): allocation needs at least two")
+    if prices:
         df = df.pct_change(fill_method=None).iloc[1:]
     n0 = len(df)
     holes = df.isna().mean()
@@ -201,6 +217,10 @@ def load_panel(args) -> tuple[pd.DataFrame, str]:
     if len(df) < 2 * df.shape[1]:
         raise SystemExit(f"{len(df)} rows for {df.shape[1]} assets: too few for a covariance; "
                          "add history or use --cov ledoit-wolf with care")
+    flat = [str(c) for c in df.columns if df[c].std() == 0]
+    if flat:
+        raise SystemExit(f"zero-variance column(s) {flat}: inverse-variance weights are undefined; "
+                         "drop them (stale prices? a cash column?)")
     return df, prov
 
 
@@ -211,11 +231,18 @@ def rolling(ret: pd.DataFrame, method: str, lookback: int, every: int, cov_kind:
     rebalance (drifting with returns in between). Costs on turnover at each rebalance."""
     R = ret.to_numpy()
     n_t, n = R.shape
+    if not 2 <= lookback < n_t or every < 1:
+        raise SystemExit(f"--lookback {lookback} and --rebalance {every} with {n_t} rows: need "
+                         "2 <= lookback < rows and rebalance >= 1")
     port, w_hist, turn = [], [], []
     w = None
     for t in range(lookback, n_t):
         if (t - lookback) % every == 0:
             cov, _ = covariance(R[t - lookback:t], cov_kind)
+            if np.any(np.diag(cov) <= 0):
+                flat = [str(c) for c, v in zip(ret.columns, np.diag(cov)) if v <= 0]
+                raise SystemExit(f"zero variance for {flat} in the {lookback} bars before "
+                                 f"{ret.index[t]}: lengthen --lookback or drop the asset")
             target = weights(method, cov, None, variant)
             tw = float(np.abs(target - w).sum()) if w is not None else float(np.abs(target).sum())
             turn.append(tw)

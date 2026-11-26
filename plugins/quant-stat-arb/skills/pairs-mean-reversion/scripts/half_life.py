@@ -62,8 +62,11 @@ def bootstrap_interval(phi_c: float, sd: float, n: int, reps: int = 1000, seed: 
         for t in range(1, n + 1):
             z[t] = phi_sim * z[t - 1] + e[t]
         hls[i] = half_life(kendall(ar1(z)["phi"], n))
-    lo, hi = np.percentile(hls, [(1 - level) / 2 * 100, (1 + level) / 2 * 100])
-    return float(lo), float(hi)
+    # Replications with no mean reversion have an infinite half-life; percentiles must keep them
+    # (interpolating between two infinities gives NaN), so stand them in with a huge finite value.
+    big = 1e300
+    lo, hi = np.percentile(np.minimum(hls, big), [(1 - level) / 2 * 100, (1 + level) / 2 * 100])
+    return (math.inf if lo >= big else float(lo)), (math.inf if hi >= big else float(hi))
 
 
 def fmt_time(bars: float, bar: pd.Timedelta | None) -> str:
@@ -95,8 +98,17 @@ def main(argv: list[str] | None = None) -> int:
 
     df, prov = qsio.load_from_args(args)
     tc = args.time_col
+    need = [c for c in ([args.col] if args.col else [args.a, args.b]) if c]
+    missing = [c for c in need if c not in df.columns]
+    if missing:
+        raise SystemExit(f"columns {missing} not found; columns are {list(df.columns)}")
     if args.formation_end:
+        if tc not in df.columns:
+            raise SystemExit(f"--formation-end needs the time column '{tc}' (or pass --time-col)")
         df = df[df[tc] < pd.Timestamp(args.formation_end, tz="UTC")]
+    if len(df) < 20:
+        raise SystemExit(f"{len(df)} bars (after --formation-end): too few for an AR(1) half-life; "
+                         "add history")
     bar = None
     if args.bar_interval:
         bar = qsio.interval_timedelta(args.bar_interval)
@@ -108,6 +120,8 @@ def main(argv: list[str] | None = None) -> int:
     elif args.a and args.b:
         a, b = df[args.a].astype(float).values, df[args.b].astype(float).values
         if not args.no_log:
+            if (a <= 0).any() or (b <= 0).any():
+                raise SystemExit("non-positive prices: cannot take logs (use --no-log for spreads/rates)")
             a, b = np.log(a), np.log(b)
         beta = args.beta
         if beta is None:
@@ -119,6 +133,8 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("pass --col SPREAD, or --a and --b (and optionally --beta)")
     if np.isnan(z).any():
         raise SystemExit("the spread has missing values: align the legs on common bars first")
+    if np.ptp(z) == 0:
+        raise SystemExit("the spread is constant: there is no reversion to measure; check the data")
     f = ar1(z)
     n = f["n"]
     phi_c = kendall(f["phi"], n)

@@ -5,8 +5,10 @@
   w_t       = min(target_per_bar / sigma_t, max_leverage)     target_per_bar = target / sqrt(periods a year)
   r_scaled  = w_t * r_t - cost * |w_t - w_t-1|                 w_t is set at the close of bar t-1
 
-Bar t's return never enters its own weight. Periods a year come from the bar size on a 365-day
-calendar (qsio.periods_per_year); --calendar equity for session-traded assets.
+Bar t's return never enters its own weight. --window N swaps the EWMA for a rolling standard
+deviation of the N returns up to t-1, for when the user names that estimator. Periods a year come
+from the bar size on a 365-day calendar (qsio.periods_per_year); --calendar equity for
+session-traded assets. The first position is charged as a trade from flat.
 
 Examples
   python3 vol_target.py --input bars.parquet --interval 1h --target 0.20
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 
 import numpy as np
@@ -27,8 +30,21 @@ import pandas as pd
 import qsio
 
 
+def parse_duration(text: str) -> pd.Timedelta:
+    """'7d', '36h', '90min', '2w' -> Timedelta. pandas 3 deprecates the lower-case 'd' and 'w'
+    units, so they are upper-cased before parsing."""
+    norm = re.sub(r"(?<=[\d\s.])([dw])$", lambda m: m.group(1).upper(), str(text).strip())
+    try:
+        td = pd.Timedelta(norm)
+    except ValueError:
+        raise SystemExit(f"cannot read the duration '{text}': use e.g. 7d, 36h or 90min") from None
+    if not td > pd.Timedelta(0):
+        raise SystemExit(f"the duration '{text}' must be positive")
+    return td
+
+
 def halflife_bars(halflife: str, interval: str) -> float:
-    return pd.Timedelta(halflife) / qsio.interval_timedelta(interval)
+    return parse_duration(halflife) / qsio.interval_timedelta(interval)
 
 
 def ewma_sigma(r: pd.Series, hl_bars: float, same_bar: bool = False) -> pd.Series:
@@ -38,12 +54,20 @@ def ewma_sigma(r: pd.Series, hl_bars: float, same_bar: bool = False) -> pd.Serie
     return np.sqrt(var if same_bar else var.shift(1))
 
 
+def rolling_sigma(r: pd.Series, window: int, same_bar: bool = False) -> pd.Series:
+    """Per-bar volatility as the rolling standard deviation (ddof 1) of the last `window` returns,
+    ending at t-1 (same_bar=True ends it at t: look-ahead, for comparison only)."""
+    sd = r.rolling(window).std(ddof=1)
+    return sd if same_bar else sd.shift(1)
+
+
 def target_weights(r: pd.Series, target: float, ppy: float, hl_bars: float, cap: float,
-                   band: float = 0.0, warmup: int | None = None, same_bar: bool = False) -> pd.Series:
-    sig = ewma_sigma(r, hl_bars, same_bar)
+                   band: float = 0.0, warmup: int | None = None, same_bar: bool = False,
+                   window: int | None = None) -> pd.Series:
+    sig = rolling_sigma(r, window, same_bar) if window else ewma_sigma(r, hl_bars, same_bar)
     w = (target / np.sqrt(ppy)) / sig
     w = w.clip(upper=cap)
-    warm = int(np.ceil(hl_bars)) if warmup is None else warmup
+    warm = (window or int(np.ceil(hl_bars))) if warmup is None else warmup
     w.iloc[:warm] = np.nan
     if band > 0:
         vals, prev = w.to_numpy().copy(), np.nan
@@ -58,9 +82,11 @@ def target_weights(r: pd.Series, target: float, ppy: float, hl_bars: float, cap:
 
 
 def run(r: pd.Series, target: float, ppy: float, hl_bars: float, cap: float, band: float,
-        cost_bps: float, warmup: int | None = None, same_bar: bool = False) -> dict:
-    w = target_weights(r, target, ppy, hl_bars, cap, band, warmup, same_bar)
-    turn = w.diff().abs().fillna(0.0)
+        cost_bps: float, warmup: int | None = None, same_bar: bool = False,
+        window: int | None = None) -> dict:
+    w = target_weights(r, target, ppy, hl_bars, cap, band, warmup, same_bar, window)
+    held = w.fillna(0.0)                 # flat during the warm-up, so the first position is a trade
+    turn = held.diff().abs().fillna(held.abs())
     scaled = (w * r - turn * cost_bps / 1e4).dropna()
     rr = r.loc[scaled.index]
     ww = w.loc[scaled.index]
@@ -92,6 +118,9 @@ def main(argv=None) -> int:
     ap.add_argument("--ret-col", default=None, help="use this column of simple returns instead of prices")
     ap.add_argument("--target", type=float, required=True, help="annualised volatility target, decimal (0.20)")
     ap.add_argument("--halflife", default="7d", help="EWMA half-life as a duration (default 7d)")
+    ap.add_argument("--window", type=int, default=None,
+                    help="use a rolling standard deviation of this many bars instead of the EWMA "
+                         "(only when the user specifies one; still ends at t-1)")
     ap.add_argument("--max-leverage", type=float, default=2.0, help="cap on the weight (default 2)")
     ap.add_argument("--band", type=float, default=0.0, help="skip rebalances smaller than this relative change")
     ap.add_argument("--cost-bps", type=float, default=0.0, help="cost per unit of turnover, bps")
@@ -104,7 +133,18 @@ def main(argv=None) -> int:
     interval = args.interval or (qsio.FREE_SAMPLES[args.sample]["interval"] if args.source == "aperiodic" else None)
     if interval is None:
         raise SystemExit("pass --interval (e.g. 1h): needed to annualise")
+    if args.window is not None and args.window < 2:
+        raise SystemExit("--window must be at least 2 bars")
+    if args.time_col not in df.columns:
+        raise SystemExit(f"no time column '{args.time_col}'; pass --time-col. Columns are {list(df.columns)}")
+    step = df[args.time_col].diff().median()
+    if pd.notna(step) and interval not in ("1w", "1mo") and \
+            abs(step / qsio.interval_timedelta(interval) - 1) > 0.01:
+        raise SystemExit(f"--interval {interval}, but the bars are {step} apart: annualising with the "
+                         "wrong bar size scales the target by sqrt of the ratio; pass the bar size")
     if args.ret_col:
+        if args.ret_col not in df.columns:
+            raise SystemExit(f"no '{args.ret_col}' column; columns are {list(df.columns)}")
         r = df.set_index(args.time_col)[args.ret_col].astype("float64")
     else:
         if args.price_col not in df.columns:
@@ -114,11 +154,19 @@ def main(argv=None) -> int:
         raise SystemExit(f"{int(r.isna().sum())} missing returns: fill gaps deliberately (or drop) first")
     ppy = qsio.periods_per_year(interval, args.calendar)
     hl = halflife_bars(args.halflife, interval)
-    res = run(r, args.target, ppy, hl, args.max_leverage, args.band, args.cost_bps)
+    if not (args.target > 0 and args.max_leverage > 0):
+        raise SystemExit("--target and --max-leverage must be positive")
+    res = run(r, args.target, ppy, hl, args.max_leverage, args.band, args.cost_bps, window=args.window)
+    if res["bars"] < 2:
+        raise SystemExit(f"{len(r)} returns leave {res['bars']} after the warm-up: add history or "
+                         "shorten --halflife / --window")
+    est = (f"rolling standard deviation of the last {args.window} returns" if args.window else
+           f"EWMA of squared returns, half-life {args.halflife} ({hl:,.0f} bars)")
+    warm = f"{args.window} bars" if args.window else "one half-life"
     lines = [f"# Volatility targeting ({interval} bars, target {args.target:.1%})", "",
-             f"Data: {prov}. {len(r)} returns; {res['bars']} after a warm-up of one half-life.",
-             f"Estimator: EWMA of squared returns, half-life {args.halflife} ({hl:,.0f} bars), from bars up "
-             f"to t-1 only. Annualised with {ppy:,.0f} periods a year ({args.calendar}).", "",
+             f"Data: {prov}. {len(r)} returns; {res['bars']} after a warm-up of {warm}.",
+             f"Estimator: {est}, from bars up to t-1 only. Annualised with {ppy:,.0f} periods a "
+             f"year ({args.calendar}).", "",
              "| | value |", "|---|---|",
              f"| realised vol of the targeted series | {res['realised_vol']:.2%} ({res['ratio']:.2f}x target) |",
              f"| realised vol of the underlying | {res['underlying_vol']:.2%} |",
@@ -133,7 +181,8 @@ def main(argv=None) -> int:
                      "of the equity. A perp at that leverage is liquidated before that: check the "
                      "liquidation price and lower the cap.")
     if args.show_lookahead:
-        la = run(r, args.target, ppy, hl, args.max_leverage, args.band, args.cost_bps, same_bar=True)
+        la = run(r, args.target, ppy, hl, args.max_leverage, args.band, args.cost_bps, same_bar=True,
+                 window=args.window)
         lines += ["", f"Look-ahead (sigma_t includes r_t; never use): realised vol {la['realised_vol']:.2%}, "
                   f"Sharpe {la['sharpe']:.2f}, worst bar {la['worst_bar_scaled']:.2%}; past-only: Sharpe "
                   f"{res['sharpe']:.2f}, worst bar {res['worst_bar_scaled']:.2%}."]
