@@ -181,7 +181,7 @@ Each one installs Foundations with it.
 
 | Skill | What it catches |
 |---|---|
-| [`portfolio-allocation`](plugins/quant-portfolio-risk/skills/portfolio-allocation/SKILL.md) | Look-ahead in volatility targeting, a library default called "HRP" |
+| [`portfolio-allocation`](plugins/quant-portfolio-risk/skills/portfolio-allocation/SKILL.md) | Look-ahead in volatility targeting, turnover that ignores price drift, a library default called "HRP" |
 
 Next in the domain plugins: market making (Avellaneda and Stoikov's 2008 tables already reproduce),
 fill markouts, and a cross-sectional factor test.
@@ -263,7 +263,8 @@ each release and fills the table below.
    a number only careful computation gives).
 2. **The math reproduces a known answer.** A published worked example, an identity, or an effect
    planted in synthetic data. For example: the deflated Sharpe ratio of Bailey and López de Prado's
-   own example comes out at 0.9004, as in the paper, and López de Prado's HRP is reproduced to 1e-16.
+   own example comes out at 0.9004, as in the paper, and López de Prado's HRP matches the paper's own
+   code exactly and its Exhibit 7 to the exhibit's rounding.
    Every number quoted in a SKILL.md is printed by a test.
 3. **It is measured with and without.** `claude plugin eval` runs every case three times with the
    plugin and three times without. A skill meets the bar when it scores at least 0.8 with it,
@@ -302,8 +303,9 @@ investment advice.
 
 Every skill cites the papers it implements, among them Bailey and López de Prado (2012, 2014), Bailey,
 Borwein, López de Prado and Zhu (2015), López de Prado (2016, 2018), Lo (2002), Cont, Kukanov and
-Stoikov (2014), Engle and Granger (1987), MacKinnon (2010), Perold (1988), Lee and Ready (1991) and
-Newey and West (1987). Any mistake in turning them into steps is ours: please open an issue.
+Stoikov (2014), Engle and Granger (1987), MacKinnon (1994, 2010), Phillips and Ouliaris (1990),
+Perold (1988), Lee and Ready (1991), Newey and West (1987) and Hansen and Hodrick (1980). Any
+mistake in turning them into steps is ours: please open an issue.
 
 ## Contributing
 

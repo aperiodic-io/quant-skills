@@ -7,7 +7,7 @@ pyarrow>=18.1
 scipy>=1.14.1
 statsmodels>=0.14.4
 scikit-learn>=1.5.2
-arch>=7.2
+arch>=9.0
 # The free sample (--source aperiodic, audit_backtest.py --demo). Opt-in; nothing else needs it.
 aperiodic[pandas]>=4.5.0
 # Optional: the quantstats tearsheet and its empyrical cross-check (performance-metrics), and

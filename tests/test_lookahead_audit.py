@@ -353,6 +353,7 @@ def test_non_numeric_features_are_compared_not_dropped(tmp_path):
 
 
 def test_polars_feature_functions(tmp_path):
+    pytest.importorskip("polars")
     f = tmp_path / "plf.py"
     f.write_text("import polars as pl\n"
                  "def make(df):\n"
