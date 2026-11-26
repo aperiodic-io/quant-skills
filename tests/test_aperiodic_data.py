@@ -413,3 +413,11 @@ def test_live_server_lists_the_tools_skill_md_names(net):
     print(f"\nlive MCP tools: {sorted(live)}")
     assert set(live) == saved and "valid one hour" in live["get_data"]
 
+
+
+def test_monthly_bars_are_known_at_the_next_month():
+    bars = pd.DataFrame({"time": pd.to_datetime(["2025-01-01", "2025-02-01"], utc=True),
+                         "open": [1.0, 2.0], "high": [1.0, 2.0], "low": [1.0, 2.0], "close": [1.0, 2.0]})
+    out = tc.map_bars(bars, venue="binance-futures", symbol="perpetual-BTC-USDT:USDT",
+                      interval="1mo", clock="exchange")
+    assert list(out["known_at"]) == list(pd.to_datetime(["2025-02-01", "2025-03-01"], utc=True))

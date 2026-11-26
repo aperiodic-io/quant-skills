@@ -632,3 +632,20 @@ def test_running_estimate_settlements_are_close_to_the_settled_rates():
     print(f"running estimate vs settled, {len(m)} settlements: {int((d > 1e-12).sum())} differ, "
           f"max |diff| {d.max():.2e}, median relative {float((d / m['settled'].abs()).median()):.2%}")
     assert len(m) == 92 and 0 < d.max() < 2e-6 and (d > 1e-12).sum() > 80
+
+
+def test_monthly_bars_end_at_the_next_month_not_after_30_44_days():
+    """A 1mo bar opened on Mar 1 holds settlements up to Apr 1 00:00. A fixed step of 30.44 days
+    ended February's bar on Mar 3 10:29 (taking March's Mar 2 settlement) and March's on Mar 31
+    10:29 (dropping the Mar 31 16:00 one)."""
+    mo = _bars([100, 110, 120], [110, 120, 130], start=pd.Timestamp("2025-01-01", tz="UTC"), freq="MS")
+    f = pd.DataFrame({"settle_ts": pd.to_datetime(["2025-03-01 00:00", "2025-03-02 08:00",
+                                                   "2025-03-31 16:00"], utc=True),
+                      "rate": [0.001, 0.002, 0.004]})
+    led = rp.ledger(mo, [1, 1, 1], interval="1mo", funding=f)
+    # held from February (next-open fills); Feb's bar (close 120) pays Mar 1, March's (130) the rest
+    assert np.allclose(led["funding"], [0, -120 * 0.001, -130 * (0.002 + 0.004)], atol=1e-12)
+    assert led.attrs["n_settlements"] == 3
+    from types import SimpleNamespace
+    _, ev = ab.c12_data(SimpleNamespace(interval="1mo"), mo)
+    assert "0 gaps" in ev, ev   # 31-day months are not gaps

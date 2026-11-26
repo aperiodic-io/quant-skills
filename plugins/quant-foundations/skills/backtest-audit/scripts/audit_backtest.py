@@ -209,7 +209,7 @@ def c5_funding(args, led, user, funding, cap):
     if funding is None:
         if user is not None and "funding" in user and user["funding"].abs().sum() > 0:
             return WARN, "the backtest books funding but no settled series was given to verify it"
-        end = pd.to_datetime(led["time"], utc=True) + qsio.interval_timedelta(args.interval)
+        end = qsio.bar_close(led["time"], args.interval)
         at8 = (end.dt.hour % 8 == 0) & (end.dt.minute == 0) & (led["position"] != 0)
         if not at8.any():
             return WARN, "no funding series given; no position is held at 00, 08 or 16 UTC"
@@ -428,10 +428,15 @@ def c11_oos(args, led):
 
 def c12_data(args, bars):
     t = pd.to_datetime(bars["time"], utc=True)
-    step = pd.Timedelta(qsio.interval_timedelta(args.interval))
-    d = t.diff().dropna()
-    gaps = int((d > step).sum())
-    missing = int(((d[d > step] / step) - 1).sum()) if gaps else 0
+    if args.interval == "1mo":  # months differ in length: count calendar months between bars
+        d = (t.dt.year * 12 + t.dt.month).diff().dropna()
+        gaps = int((d > 1).sum())
+        missing = int((d[d > 1] - 1).sum())
+    else:
+        step = pd.Timedelta(qsio.interval_timedelta(args.interval))
+        d = t.diff().dropna()
+        gaps = int((d > step).sum())
+        missing = int(((d[d > step] / step) - 1).sum()) if gaps else 0
     o, h, l, c = (bars[k] for k in ("open", "high", "low", "close"))
     nan = bars[["open", "high", "low", "close"]].isna().any(axis=1)
     bad = int(((l > o) | (l > c) | (h < o) | (h < c) | (l <= 0) | nan).sum())

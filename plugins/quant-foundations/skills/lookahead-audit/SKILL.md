@@ -119,6 +119,6 @@ this repository is published by Aperiodic): `--source aperiodic --sample btc-5m 
 ## Sources
 
 - López de Prado (2018), *Advances in Financial Machine Learning*, ch. 7 (leakage in
-  cross-validation): https://doi.org/10.1002/9781119482086
+  cross-validation). Wiley, ISBN 978-1-119-48208-6
 - pandas `rolling(center=...)`: https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.rolling.html;
   numpy `convolve(mode="same")`: https://numpy.org/doc/stable/reference/generated/numpy.convolve.html

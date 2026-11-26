@@ -52,7 +52,7 @@ def settlements_from_bars(funding_bars: pd.DataFrame, interval: str, every_hours
     `mark`, if given, is a series aligned with `funding_bars` (end-of-bar snapshot).
     """
     t = pd.to_datetime(funding_bars[time_col], utc=True)
-    end = t + qsio.interval_timedelta(interval)
+    end = qsio.bar_close(t, interval)  # a 1mo bar ends at the next month's start
     on = (end.dt.minute == 0) & (end.dt.second == 0) & (end.dt.hour % every_hours == 0)
     out = pd.DataFrame({"settle_ts": end[on].reset_index(drop=True),
                         "rate": funding_bars.loc[on, rate_col].astype(float).to_numpy()})
@@ -69,15 +69,17 @@ def _match_settlements(known_at: pd.Series, funding: pd.DataFrame, interval: str
     epoch's) and bars with several settlements each are matched too; -1 marks a gap.
     """
     s = pd.to_datetime(funding["settle_ts"], utc=True).dt.round("1s")
-    step = pd.Timedelta(qsio.interval_timedelta(interval))
     ka = pd.to_datetime(known_at, utc=True)
-    first, last = ka.iloc[0] - step, ka.iloc[-1]
+    # each bar's open; a month is not a fixed step
+    opens = (ka - pd.DateOffset(months=1) if interval == "1mo"
+             else ka - pd.Timedelta(qsio.interval_timedelta(interval)))
+    first, last = opens.iloc[0], ka.iloc[-1]
     inside = (s > first) & (s <= last)
     ka_ns = ka.to_numpy(dtype="datetime64[ns]")
     s_ns = s[inside].to_numpy(dtype="datetime64[ns]")
     pos = np.searchsorted(ka_ns, s_ns, side="left")           # first bar ending at or after s
     pos = np.minimum(pos, len(ka_ns) - 1)
-    starts = ka_ns[pos] - step.to_timedelta64()
+    starts = opens.to_numpy(dtype="datetime64[ns]")[pos]
     pos = np.where(starts < s_ns, pos, -1)                    # s must fall inside that bar
     return inside, pos
 
@@ -129,7 +131,7 @@ def ledger(bars: pd.DataFrame, target, *, interval: str, execution: str = "next-
             fill_px[1:] = c[:-1]
 
     t = pd.to_datetime(bars[time_col], utc=True).reset_index(drop=True)
-    known_at = t + qsio.interval_timedelta(interval)
+    known_at = qsio.bar_close(t, interval)
     fund_rate = np.zeros(n)
     fund_lin = np.zeros(n)   # sum of mark x rate over the bar's settlements (linear)
     fund_inv = np.zeros(n)   # sum of rate / mark (inverse)
