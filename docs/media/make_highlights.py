@@ -13,10 +13,16 @@ functions (audit_backtest.py and recompute_pnl.py, ofi.py, metrics.py), and prin
 qsio caches the sample under QUANT_SKILLS_CACHE (default ~/.cache/quant-skills) and downloads it
 when absent.
 
-Fonts: the published PNGs use Mona Sans and JetBrains Mono (both SIL Open Font License). Set
-QS_FONT_DIR to a folder holding MonaSans-Regular.ttf, MonaSans-Bold.ttf and JetBrainsMono.ttf
-(QS_MONO_FONT may name the mono file on its own). They are not shipped with this repository;
-without them the charts fall back to DejaVu Sans, with the same numbers.
+Fonts: the published PNGs use Mona Sans Expanded and JetBrains Mono (both SIL Open Font
+License), from these releases:
+  https://github.com/github/mona-sans/releases/download/v2.0/MonaSans.zip
+      MonaSans/ttf/MonaSansExpanded-Regular.ttf and MonaSansExpanded-Bold.ttf
+  https://github.com/JetBrains/JetBrainsMono/releases/download/v2.304/JetBrainsMono-2.304.zip
+      fonts/ttf/JetBrainsMono-Regular.ttf
+Set QS_FONT_DIR to a folder holding those three files (MonaSans-Regular.ttf, MonaSans-Bold.ttf
+and JetBrainsMono.ttf are read too; QS_MONO_FONT may name the mono file on its own). They are not
+shipped with this repository; without them the charts fall back to DejaVu Sans, with the same
+numbers.
 Needs numpy, pandas, matplotlib, Pillow, statsmodels, pyarrow, and the `aperiodic` client when
 the sample is not cached yet. Output is deterministic: the same inputs give the same PNG bytes.
 """
@@ -70,12 +76,17 @@ MAX_BYTES = 300_000
 def setup_fonts() -> tuple[list[str], list[str]]:
     font_dir = Path(os.environ.get("QS_FONT_DIR", ""))
     sans, mono = ["DejaVu Sans"], ["DejaVu Sans Mono"]
-    regular, bold = font_dir / "MonaSans-Regular.ttf", font_dir / "MonaSans-Bold.ttf"
+    for stem in ("MonaSansExpanded", "MonaSans"):
+        regular, bold = font_dir / f"{stem}-Regular.ttf", font_dir / f"{stem}-Bold.ttf"
+        if regular.exists() and bold.exists():
+            break
     if regular.exists() and bold.exists():
         font_manager.fontManager.addfont(str(regular))
         font_manager.fontManager.addfont(str(bold))
         sans = [font_manager.FontProperties(fname=str(regular)).get_name(), "DejaVu Sans"]
     mono_file = Path(os.environ.get("QS_MONO_FONT", font_dir / "JetBrainsMono.ttf"))
+    if not mono_file.exists() and (font_dir / "JetBrainsMono-Regular.ttf").exists():
+        mono_file = font_dir / "JetBrainsMono-Regular.ttf"
     if mono_file.exists():
         font_manager.fontManager.addfont(str(mono_file))
         mono = [font_manager.FontProperties(fname=str(mono_file)).get_name(), "DejaVu Sans Mono"]
