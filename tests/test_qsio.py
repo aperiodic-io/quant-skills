@@ -93,3 +93,17 @@ def test_a_bad_input_file_is_a_message_from_the_cli_not_a_traceback(tmp_path):
     qsio.add_source_args(ap)
     with pytest.raises(SystemExit, match="does not exist"):
         qsio.load_from_args(ap.parse_args(["--input", str(tmp_path / "missing.csv")]))
+
+
+def test_a_long_table_is_checked_per_key(tmp_path):
+    f = tmp_path / "long.csv"
+    f.write_text("time,asset,ret\n2025-05-01,A,0.1\n2025-05-01,B,0.2\n2025-05-02,A,0.3\n2025-05-02,B,0.4\n")
+    with pytest.raises(ValueError, match="duplicated 'time'"):
+        qsio.load_table(f)
+    assert len(qsio.load_table(f, keys=("asset",))) == 4
+    f.write_text("time,asset,ret\n2025-05-01,A,0.1\n2025-05-01,A,0.2\n")
+    with pytest.raises(ValueError, match=r"1 duplicated \(time, asset\) rows"):
+        qsio.load_table(f, keys=("asset",))
+    f.write_text("time,asset,ret\n2025-05-02,A,0.1\n2025-05-01,A,0.2\n")
+    with pytest.raises(ValueError, match="within each asset"):
+        qsio.load_table(f, keys=("asset",))

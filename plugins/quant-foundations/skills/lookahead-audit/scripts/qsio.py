@@ -123,10 +123,15 @@ _CSV = {".csv", ".txt"}
 _COMPRESSED = {".gz", ".bz2", ".zip", ".xz", ".zst"}
 
 
-def load_table(path: str | Path, time_col: str = "time") -> pd.DataFrame:
+def load_table(path: str | Path, time_col: str = "time",
+               keys: tuple[str, ...] | list[str] = ()) -> pd.DataFrame:
     """Read your own Parquet or CSV (also .csv.gz and .tsv). Parses `time_col` to UTC (epoch
     numbers too, see `to_utc`), sorts nothing silently: an unsorted or duplicated time column is
-    an error you should see. A time index saved with the Parquet file is turned back into a column."""
+    an error you should see. A time index saved with the Parquet file is turned back into a column.
+
+    keys: for a long table (one row per time and asset), the columns that with `time_col` name a
+    row, e.g. ("asset",). Those present in the file make time sorted and unique per key instead
+    of over the whole table."""
     path = Path(path)
     if not path.exists():
         raise FileNotFoundError(f"{path} does not exist")
@@ -148,12 +153,22 @@ def load_table(path: str | Path, time_col: str = "time") -> pd.DataFrame:
         except ValueError as exc:
             raise ValueError(f"{path}: {exc}") from None
         df[time_col] = t
-        if not t.is_monotonic_increasing:
-            raise ValueError(f"{path}: '{time_col}' is not sorted ascending; sort it and check why")
-        dups = int(t.duplicated().sum())
-        if dups:
-            raise ValueError(f"{path}: {dups} duplicated '{time_col}' values; "
+        by = [k for k in keys if k in df.columns]
+        if by:
+            dups = int(df.duplicated([time_col, *by]).sum())
+            what = f"({time_col}, {', '.join(by)}) rows"
+            ok = df.groupby(by, sort=False)[time_col].apply(lambda x: x.is_monotonic_increasing).all()
+            where = f" within each {'/'.join(by)}"
+        else:
+            dups = int(t.duplicated().sum())
+            what = f"'{time_col}' values"
+            ok, where = t.is_monotonic_increasing, ""
+        if dups:  # first: a duplicate is the more specific problem, and it also breaks the order
+            raise ValueError(f"{path}: {dups} duplicated {what}; "
                              "de-duplicate deliberately (last update wins?) before analysis")
+        if not ok:
+            raise ValueError(f"{path}: '{time_col}' is not sorted ascending{where}; "
+                             "sort it and check why")
     return _to_float64(df)
 
 
