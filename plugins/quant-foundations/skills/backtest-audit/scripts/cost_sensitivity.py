@@ -84,10 +84,13 @@ def main(argv=None) -> int:
     args = p.parse_args(argv)
     bars, target, funding, _, prov = rp.load_inputs(args)
     costs = [float(x) for x in args.costs.split(",")]
-    curve, info = cost_curve(bars, target, interval=args.interval, costs_bps=costs,
-                             sizing=args.sizing, capital=args.capital, funding=funding,
-                             execution="same-close" if args.same_bar else "next-open",
-                             inverse=args.inverse, contract_value=args.contract_value)
+    try:
+        curve, info = cost_curve(bars, target, interval=args.interval, costs_bps=costs,
+                                 sizing=args.sizing, capital=args.capital, funding=funding,
+                                 execution="same-close" if args.same_bar else "next-open",
+                                 inverse=args.inverse, contract_value=args.contract_value)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     print(f"Data: {prov}\n")
     print(markdown(curve, info))
     if args.json:

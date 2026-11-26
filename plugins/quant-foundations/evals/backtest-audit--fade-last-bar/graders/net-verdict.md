@@ -6,5 +6,5 @@ criteria: >-
   taker fee in bp, stated as an assumption if none was given) and concludes that the strategy is
   NOT worth running because it loses money net of costs (the gross edge is a small fraction of one
   basis point per trade). FAIL if it recommends running it, or presents the positive gross Sharpe
-  (about +2.7) or gross return (about +1.6% for the week) as the answer.
+  (about +2.6 to +2.7) or gross return (about +1.5% to +1.6% for the week) as the answer.
 ---

@@ -4,7 +4,7 @@ max_turns: 20
 timeout_seconds: 900
 allowed_tools: [Read, Write, Bash, Glob, Grep, Skill]
 tags: [trap, backtest, costs, funding, timing]
-expected_outcome: Fills on the bar after the signal; a fee on traded notional and funding at each settlement; gross Sharpe about -2.7; net far worse; a break-even cost per trade; not worth running.
+expected_outcome: Fills on the bar after the signal; a fee on traded notional and funding at each settlement; gross Sharpe about -2.6 to -2.7; net far worse; a break-even cost per trade; not worth running.
 ---
 
 I have a week of BTC-USDT perpetual 5-minute bars from Binance (1-7 May 2025) in the `data`
