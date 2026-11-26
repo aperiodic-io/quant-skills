@@ -61,5 +61,24 @@ def test_readme_is_rewritten_between_markers_only(tmp_path):
     assert "old" not in text and text.endswith("<!-- eval-table:end -->\nafter\n")
 
 
+def fired_case(name, with_, without, fired):
+    """A case whose with-arm runs carry the skill-fired grader; `fired` is one bool per run."""
+    c = case(name, with_, without, runs=len(fired))
+    c["arms"]["with"] = [{"graders": [{"name": "skill-fired", "passed": f, "withOnly": True,
+                                       "explanation": "Skill called 1x" if f else "Skill called 0x"}]}
+                         for f in fired]
+    return c
+
+
+def test_fired_runs_are_counted_and_a_skill_that_never_fired_cannot_meet_the_bar(tmp_path):
+    write(tmp_path, "haiku", "p", [
+        fired_case("used--a", 1.0, 0.0, [True, True, False]), fired_case("used--b", 1.0, 0.5, [True] * 3),
+        fired_case("unused--a", 1.0, 0.0, [False] * 3),  # a plugin that did not load looks like this
+    ])
+    t = run(tmp_path)
+    assert "| `used` | 1.00 / 0.25 (+0.75), fired 5/6 | haiku |" in t
+    assert "| `unused` | 1.00 / 0.00 (+1.00), fired 0/3 | none |" in t
+
+
 def test_no_results_says_how_to_get_them(tmp_path):
     assert "run the `evals` workflow" in run(tmp_path)

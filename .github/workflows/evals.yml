@@ -146,6 +146,18 @@ jobs:
           if [ "$AUTH" = oauth ]; then unset ANTHROPIC_API_KEY; else unset CLAUDE_CODE_OAUTH_TOKEN; fi
           # The sandbox hides the home directory, and the checkout lives under it; run from /tmp.
           cp -r "$GITHUB_WORKSPACE" /tmp/qs && cd /tmp/qs
+          # claude plugin eval loads only the plugin under test. A domain plugin's dependency on
+          # quant-foundations is then unmet, and Claude Code skips the whole plugin: the "with" arm
+          # runs without the skill. Each skill is self-contained, so drop the dependency in this
+          # copy and measure the plugin on its own.
+          python3 - <<'PY'
+          import glob, json
+          for f in glob.glob("plugins/*/.claude-plugin/plugin.json"):
+              d = json.load(open(f))
+              if d.pop("dependencies", None) is not None:
+                  json.dump(d, open(f, "w"), indent=2)
+                  print(f"eval copy: dropped the dependencies of {f}")
+          PY
           out="$GITHUB_WORKSPACE/results/$MODEL"
           mkdir -p "$out"
           [ -n "$PLUGINS" ] || PLUGINS=$(ls plugins | paste -sd, -)
@@ -158,6 +170,18 @@ jobs:
               --max-cost-usd "$MAX_COST" \
               --json "$out/$p.json" --report "$out/$p.html" || echo "::warning::$p on $MODEL exited $?"
             echo "::endgroup::"
+            # A with arm in which no skill ever fired did not measure the skill: usually the plugin
+            # did not load. The table marks it; say it here too.
+            python3 - "$out/$p.json" "$p" "$MODEL" <<'PY' || true
+          import json, sys
+          d = json.load(open(sys.argv[1]))
+          runs = [r for c in d.get("cases", []) for r in (c.get("arms") or {}).get("with") or []]
+          fired = [any(g.get("passed") for g in r.get("graders") or [] if g.get("name") == "skill-fired")
+                   for r in runs]
+          if runs and not any(fired):
+              print(f"::warning::{sys.argv[2]} on {sys.argv[3]}: no skill fired in any of {len(runs)} runs "
+                    "with the plugin. Check that the plugin loads (an unmet dependency skips it).")
+          PY
             # A credential the eval's agents could not use ends every case the same way: stop early.
             if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if "auth" in str(d.get("partialReason","")).lower() else 1)' "$out/$p.json" 2>/dev/null; then
               echo "::error::$p on $MODEL: the eval's agents could not authenticate with the $AUTH credential. Try the other secret."
