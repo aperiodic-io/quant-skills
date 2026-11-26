@@ -9,7 +9,7 @@ parent order of X with fills x_i at p_i (Q = sum x_i), decision mid P_d, arrival
 
   delay        = s * X * (P_a - P_d)               waiting between decision and arrival
   execution    = s * sum x_i (p_i - P_a)           impact + timing while working the order
-     at_fill   = s * sum x_i (p_i - mid_i)         spread and immediate impact (mid at each fill)
+     at_fill   = s * sum x_i (p_i - mid_i)         spread + immediate impact; mid_i = mid just before fill i
      drift     = s * sum x_i (mid_i - P_a)         market move and permanent impact during the order
   opportunity  = s * (X - Q) * (P_e - P_a)         the part never filled, marked at the end
   fees         = sum of fees
@@ -43,18 +43,25 @@ COMPONENTS = ["delay", "execution", "opportunity", "fees"]
 
 
 # ----------------------------------------------------------------------------- loading
-def parse_time(s: pd.Series) -> pd.Series:
+def parse_time(s: pd.Series, allow_missing: bool = False) -> pd.Series:
+    """UTC timestamps from datetimes, ISO strings or epochs (unit guessed by size; fractional
+    float epochs keep their fraction). Missing values are an error unless allow_missing."""
+    if not allow_missing and s.isna().any():
+        raise SystemExit(f"'{s.name}' has {int(s.isna().sum())} missing timestamps; fill or drop those rows")
+    if s.isna().all():
+        return pd.Series(pd.NaT, index=s.index, dtype="datetime64[ns, UTC]")
     if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
         mx = float(np.nanmax(np.abs(s.to_numpy(dtype="float64"))))
         unit = "ns" if mx > 1e17 else "us" if mx > 1e14 else "ms" if mx > 1e11 else "s"
-        return pd.to_datetime(s.astype("int64"), unit=unit, utc=True).dt.as_unit("ns")
+        v = s.astype("int64") if pd.api.types.is_integer_dtype(s) else s.astype("float64")
+        return pd.to_datetime(v, unit=unit, utc=True).dt.as_unit("ns")
     return pd.to_datetime(s, utc=True).dt.as_unit("ns")
 
 
 def side_sign(v) -> np.ndarray:
     s = pd.Series(v).astype(str).str.strip().str.lower()
-    out = np.where(s.isin(["buy", "b", "1", "+1", "long"]), 1.0,
-                   np.where(s.isin(["sell", "s", "-1", "short"]), -1.0, np.nan))
+    out = np.where(s.isin(["buy", "b", "1", "+1", "1.0", "long"]), 1.0,
+                   np.where(s.isin(["sell", "s", "-1", "-1.0", "short"]), -1.0, np.nan))
     if np.isnan(out).any():
         raise SystemExit(f"side values {sorted(set(s[np.isnan(out)]))} are not buy/sell")
     return out
@@ -78,8 +85,10 @@ def load_fills(path) -> pd.DataFrame:
         "qty": f[_col(f, ["qty", "quantity", "size"], "fill quantity")].astype("float64").abs(),
         "price": f[_col(f, ["price", "fill_price", "px"], "fill price")].astype("float64"),
     })
+    if out[["qty", "price"]].isna().any().any() or (out["price"] <= 0).any():
+        raise SystemExit("fills: missing quantity or price, or a price <= 0; fix or drop those rows")
     fee = _col(f, ["fee", "fees", "commission"], "fee", required=False)
-    out["fee"] = f[fee].astype("float64") if fee else 0.0
+    out["fee"] = f[fee].astype("float64").fillna(0.0) if fee else 0.0
     side = _col(f, ["side"], "side", required=False)
     if side:
         out["side"] = side_sign(f[side])
@@ -95,11 +104,14 @@ def load_orders(path) -> pd.DataFrame:
         "arrival_ts": parse_time(o[_col(o, ["arrival_ts"], "arrival_ts")]),
     })
     d = _col(o, ["decision_ts"], "decision_ts", required=False)
-    out["decision_ts"] = parse_time(o[d]) if d else out["arrival_ts"]
+    out["decision_ts"] = (parse_time(o[d], allow_missing=True).fillna(out["arrival_ts"]) if d
+                          else out["arrival_ts"])
     e = _col(o, ["end_ts"], "end_ts", required=False)
-    out["end_ts"] = parse_time(o[e]) if e else pd.NaT
+    out["end_ts"] = parse_time(o[e], allow_missing=True) if e else pd.NaT
     if out.order_id.duplicated().any():
         raise SystemExit("orders: duplicated order_id")
+    if not (out.target_qty > 0).all():
+        raise SystemExit("orders: target_qty must be > 0 (it is the paper portfolio the cost is measured on)")
     if (out.decision_ts > out.arrival_ts).any():
         raise SystemExit("orders: decision_ts after arrival_ts; check the clocks")
     return out
@@ -121,16 +133,28 @@ class Market:
             t = _col(q, ["ts_recv", "ts_event", "ts", "time", "exchange_timestamp"], "quote time")
             b = _col(q, ["bid_px", "bid_price"], "bid")
             a = _col(q, ["ask_px", "ask_price"], "ask")
-            self.t = parse_time(q[t]).to_numpy()
-            self.mid = ((q[b] + q[a]) / 2).to_numpy(dtype="float64")
-            self.kind = "quotes (mid at or before each time)"
+            bid, ask = q[b].astype("float64"), q[a].astype("float64")
+            bad = (bid.isna() | ask.isna() | (bid <= 0) | (bid > ask)).to_numpy()
+            if bad.any():
+                print(f"note: dropped {int(bad.sum())} quotes with a missing or non-positive side or "
+                      "bid > ask", file=sys.stderr)
+            self.t = pd.DatetimeIndex(parse_time(q[t])).asi8[~bad]
+            self.mid = ((bid + ask) / 2).to_numpy(dtype="float64")[~bad]
+            if len(self.t) == 0:
+                raise SystemExit("quotes: no usable quote (every row has a missing side or bid > ask)")
+            if (np.diff(self.t) < 0).any():
+                raise SystemExit(f"quotes: '{t}' is not sorted ascending; sort the quotes by time "
+                                 "(the as-of join needs it) and check why they were out of order")
+            self.kind = "quotes (mid at or before each time; the prevailing mid strictly before each fill)"
         elif bars is not None:
             if interval is None:
                 raise SystemExit("bars need --interval (e.g. 1m, 5m)")
             bb = qsio.add_known_at(bars, interval)
             m = _col(bb, ["mid", "midprice", "close"], "mid or close")
-            self.t = parse_time(bb["known_at"]).to_numpy()
+            self.t = pd.DatetimeIndex(parse_time(bb["known_at"])).asi8
             self.mid = bb[m].to_numpy(dtype="float64")
+            if (np.diff(self.t) < 0).any():
+                raise SystemExit("bars: 'time' is not sorted ascending; sort the bars by time")
             self.bars = bb
             self.interval = interval
             self.kind = f"bars ({m} known at bar close, {interval})"
@@ -138,19 +162,24 @@ class Market:
             raise SystemExit("give market data: --quotes, or --input bars with --interval, "
                              "or --source aperiodic")
 
-    def mid_at(self, ts) -> np.ndarray:
-        q = pd.DatetimeIndex(pd.to_datetime(ts, utc=True)).as_unit("ns").to_numpy()
-        i = np.searchsorted(self.t, q, side="right") - 1
+    def mid_at(self, ts, strict: bool = False) -> np.ndarray:
+        """Last mid at or before each time; strict=True: strictly before (quotes only: a quote
+        stamped with a fill's own timestamp may already show that fill's impact)."""
+        q = pd.DatetimeIndex(pd.to_datetime(ts, utc=True)).as_unit("ns").asi8
+        side = "left" if strict and self.bars is None else "right"
+        i = np.searchsorted(self.t, q, side=side) - 1
         return np.where(i >= 0, self.mid[np.clip(i, 0, None)], np.nan)
 
-    def interval_vwap(self, start, end) -> tuple[float, float, str]:
-        """VWAP and market volume over [start, end). Trades if given (exact), else whole bars inside."""
+    def interval_vwap(self, start, end, closed_end: bool = False) -> tuple[float, float, str]:
+        """VWAP and market volume over [start, end) ([start, end] with closed_end, used when the
+        window ends at the last fill, so that fill's own print is in it). Trades if given (exact),
+        else whole bars inside."""
         if self.trades is not None:
             tr = self.trades
-            m = (tr["_ts"] >= start) & (tr["_ts"] < end)
+            m = (tr["_ts"] >= start) & ((tr["_ts"] <= end) if closed_end else (tr["_ts"] < end))
             v = tr.loc[m, "_q"].sum()
             return (float((tr.loc[m, "_p"] * tr.loc[m, "_q"]).sum() / v) if v > 0 else np.nan,
-                    float(v), "trades in [arrival, end)")
+                    float(v), "trades in [arrival, end" + ("]" if closed_end else ")"))
         if self.bars is not None and {"vwap", "volume"} <= set(self.bars.columns):
             b = self.bars
             m = (b["time"] >= start) & (b["known_at"] <= end)
@@ -168,7 +197,11 @@ class Market:
 def shortfall(orders: pd.DataFrame, fills: pd.DataFrame, mkt: Market) -> pd.DataFrame:
     """One row per parent order: IS in currency and bps of decision notional, decomposed."""
     fills = fills.copy()
-    fills["mid_fill"] = mkt.mid_at(fills["ts"])
+    fills["mid_fill"] = mkt.mid_at(fills["ts"], strict=True)
+    orphan = ~fills["order_id"].isin(orders["order_id"])
+    if orphan.any():
+        print(f"note: {int(orphan.sum())} fills belong to no parent order and are ignored: order_id "
+              f"{sorted(fills.loc[orphan, 'order_id'].unique())[:10]}", file=sys.stderr)
     rows = []
     for o in orders.itertuples(index=False):
         f = fills[fills.order_id == o.order_id]
@@ -177,6 +210,14 @@ def shortfall(orders: pd.DataFrame, fills: pd.DataFrame, mkt: Market) -> pd.Data
             raise SystemExit(f"order {o.order_id}: fills on the other side of the parent order")
         if len(f) and (f["ts"] < o.arrival_ts).any():
             raise SystemExit(f"order {o.order_id}: fills before arrival_ts; check the clocks")
+        if pd.notna(o.end_ts) and len(f) and (f["ts"] > o.end_ts).any():
+            raise SystemExit(f"order {o.order_id}: fills after end_ts; check the clocks or end_ts")
+        if pd.notna(o.end_ts) and o.end_ts < o.arrival_ts:
+            raise SystemExit(f"order {o.order_id}: end_ts before arrival_ts; check the clocks")
+        if pd.isna(o.end_ts) and f["qty"].sum() < X * (1 - 1e-9):
+            print(f"note: order {o.order_id} is partly filled and has no end_ts: the unfilled part is "
+                  "marked at the last fill (or arrival), which understates opportunity cost; give end_ts",
+                  file=sys.stderr)
         end = o.end_ts if pd.notna(o.end_ts) else (f["ts"].max() if len(f) else o.arrival_ts)
         Pd, Pa, Pe = (float(v) for v in mkt.mid_at([o.decision_ts, o.arrival_ts, end]))
         Q = float(f["qty"].sum())
@@ -197,8 +238,9 @@ def shortfall(orders: pd.DataFrame, fills: pd.DataFrame, mkt: Market) -> pd.Data
         r["fees"] = float(f["fee"].sum())
         r["total"] = r["delay"] + r["execution"] + r["opportunity"] + r["fees"]
         for k in COMPONENTS + ["at_fill", "drift", "total"]:
+            r[k] += 0.0                                   # -0.0 (a sell's zero) prints as 0.00
             r[f"{k}_bps"] = r[k] / r["paper_notional"] * 1e4
-        vw, vol, how = mkt.interval_vwap(o.arrival_ts, end)
+        vw, vol, how = mkt.interval_vwap(o.arrival_ts, end, closed_end=pd.isna(o.end_ts))
         r["vwap"], r["market_volume"], r["vwap_source"] = vw, vol, how
         r["participation"] = Q / vol if vol and vol > 0 else np.nan
         r["vs_arrival_bps"] = s * (r["avg_px"] - Pa) / Pa * 1e4 if Q else np.nan

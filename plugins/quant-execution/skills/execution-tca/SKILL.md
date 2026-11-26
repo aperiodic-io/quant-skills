@@ -26,7 +26,8 @@ the errors live.
 - **fills**: `ts_fill`, `order_id`, `qty`, `price`, `fee` (quote currency; positive paid, negative
   rebate), optional `side`.
 - **parent_orders**: `order_id`, `side` (buy/sell), `target_qty`, `decision_ts`, `arrival_ts`,
-  optional `end_ts` (default: the last fill).
+  optional `end_ts` (default: the last fill; give it for any partly filled order, or the unfilled
+  part is marked at the last fill and its opportunity cost understated).
 - **market data** for mids: event-level L1 quotes (`ts`, `bid_px`, `ask_px`), or left-labelled
   bars (`time`, `mid` or `close`, optional `vwap` and `volume`) with `--interval`; optional market
   trades (`ts`, `price`, `size`) for an exact interval VWAP and participation.
@@ -46,21 +47,24 @@ perpetual, 5m bars, May 2025, priced from the `l1_price`, `vwap` and `ohlcv` dat
    is a cost for both sides. Fees positive when paid. Convert fees charged in another coin (BNB,
    OKB) to the quote currency first.
 2. **Take benchmark prices as mids by backward as-of join**: decision mid at `decision_ts`, arrival
-   mid at `arrival_ts`, mid at each fill, end mid at `end_ts`. With bars, a bar's value is known at
-   its close (`time + interval`), so the arrival mid is the last bar that closed at or before
-   arrival. Never the arrival bar's own close, the first fill, or the last trade print.
+   mid at `arrival_ts`, end mid at `end_ts`, and at each fill the prevailing mid strictly before
+   it (a quote stamped with the fill's own time may already show the fill). With bars, a bar's
+   value is known at its close (`time + interval`), so the arrival mid is the last bar that
+   closed at or before arrival. Never the arrival bar's own close, the first fill, or the last trade print.
 3. **Run it:**
    ```bash
    python3 scripts/tca.py analyse --fills fills.csv --orders orders.csv --quotes quotes.parquet \
      --trades market_trades.parquet --json tca.json --per-order-out per_order.csv
    ```
-   It stops on fills before arrival, fills on the wrong side, and a decision after arrival. Fix
-   the data rather than the check.
+   It stops on fills before arrival or after `end_ts`, fills on the wrong side, a decision after
+   arrival and unsorted quotes. Fix the data rather than the check.
 4. **Read the decomposition** (Perold 1988, with the delay term of Kissell 2013), in bps of
    target x decision mid, which sums exactly to the total:
    delay = s X (P_a - P_d); execution = s sum x_i (p_i - P_a), itself at-fill (spread and
    immediate impact against the mid at each fill) plus drift; opportunity = s (X - Q)(P_end - P_a)
-   on the unfilled part; fees.
+   on the unfilled part; fees. Kissell charges delay on the filled quantity only and marks the
+   unfilled part from the decision mid; here delay is on the whole target, so opportunity runs from
+   arrival. The total is the same.
 5. **Aggregate by notional**: sum of costs over sum of decision notional. Report buys and sells
    separately as well, and the per-order median and p90.
 6. **Benchmarks other than arrival** are context: interval VWAP over the order's own window

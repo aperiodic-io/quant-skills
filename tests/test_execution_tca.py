@@ -48,7 +48,7 @@ def test_hand_computed_buy():
     q = _quotes([(T0, 100.0), (T0 + pd.Timedelta("1min"), 101.0), (T0 + pd.Timedelta("5min"), 102.0),
                  (T0 + pd.Timedelta("10min"), 103.0)])
     o = _orders([("A", "buy", 10, T0, T0 + pd.Timedelta("1min"), T0 + pd.Timedelta("10min"))])
-    f = _fills([(T0 + pd.Timedelta("5min"), "A", 6, 102.5, 1.0)])
+    f = _fills([(T0 + pd.Timedelta("5min1s"), "A", 6, 102.5, 1.0)])
     r = _run(o, f, q).iloc[0]
     # paper: 10 @ 100 = 1000. delay 10*(101-100) = 10; execution 6*(102.5-101) = 9;
     # at fill 6*(102.5-102) = 3, drift 6*(102-101) = 6; opportunity 4*(103-101) = 8; fees 1
@@ -138,6 +138,74 @@ def test_asof_join_never_uses_a_later_quote_or_an_unfinished_bar():
     # 14:07 sits inside the 14:05 bar, which closes at 14:10: only the 14:00 bar (known 14:05) counts
     assert mb.mid_at([T0 + pd.Timedelta("7min")])[0] == 1.0
     assert mb.mid_at([T0 + pd.Timedelta("10min")])[0] == 2.0
+
+
+def test_fill_mid_is_the_quote_strictly_before_the_fill():
+    """A quote stamped with the fill's own time can already show the fill (the ask it lifted is
+    gone). The at-fill cost uses the prevailing mid, strictly before; arrival uses at-or-before."""
+    q = _quotes([(T0, 100.0), (T0 + pd.Timedelta("2min"), 100.0), (T0 + pd.Timedelta("2min"), 100.5)])
+    o = _orders([("A", "buy", 1, T0, T0, T0 + pd.Timedelta("5min"))])
+    f = _fills([(T0 + pd.Timedelta("2min"), "A", 1, 100.1, 0.0)])
+    r = _run(o, f, q).iloc[0]
+    assert r.at_fill == pytest.approx(0.1) and r.drift == pytest.approx(0.0)   # not -0.4 and +0.5
+    assert r.execution == pytest.approx(0.1)
+    assert tca.Market(quotes=q).mid_at([T0 + pd.Timedelta("2min")])[0] == pytest.approx(100.5)
+
+
+def test_market_rejects_unsorted_quotes_and_drops_bad_ones(capsys):
+    q = _quotes([(T0 + pd.Timedelta("1min"), 101.0), (T0, 100.0)])
+    with pytest.raises(SystemExit, match="not sorted"):
+        tca.Market(quotes=q)
+    q = _quotes([(T0, 100.0), (T0 + pd.Timedelta("1min"), 101.0), (T0 + pd.Timedelta("2min"), 102.0)])
+    q.loc[1, "ask_px"] = np.nan                     # one-sided book: no mid, keep the last good one
+    q.loc[2, "bid_px"] = 103.0                      # crossed
+    m = tca.Market(quotes=q)
+    assert m.mid_at([T0 + pd.Timedelta("3min")])[0] == pytest.approx(100.0)
+    assert "dropped 2 quotes" in capsys.readouterr().err
+
+
+def test_order_checks_end_ts_orphans_and_float_epochs(capsys):
+    q = _quotes([(T0, 100.0)])
+    o = _orders([("A", "buy", 1, T0, T0, T0 + pd.Timedelta("1min"))])
+    late = _fills([(T0 + pd.Timedelta("2min"), "A", 1, 100.1, 0.0)])
+    with pytest.raises(SystemExit, match="after end_ts"):
+        _run(o, late, q)
+    f = _fills([(T0 + pd.Timedelta("30s"), "A", 1, 100.1, 0.0), (T0 + pd.Timedelta("30s"), "Z", 1, 1.0, 0.0)])
+    _run(o, f, q)
+    assert "1 fills belong to no parent order" in capsys.readouterr().err
+    ep = pd.Series([1746057600.25, 1746057601.75], name="ts")
+    assert tca.parse_time(ep).tolist() == [pd.Timestamp("2025-05-01 00:00:00.25", tz="UTC"),
+                                           pd.Timestamp("2025-05-01 00:00:01.75", tz="UTC")]
+    with pytest.raises(SystemExit, match="missing timestamps"):
+        tca.parse_time(pd.Series([1746057600.0, np.nan], name="ts"))
+    assert tca.side_sign(pd.Series([1.0, -1.0])).tolist() == [1.0, -1.0]
+
+
+def test_loaders_reject_unusable_rows(tmp_path):
+    (tmp_path / "f.csv").write_text("ts_fill,order_id,qty,price,fee\n2025-05-12T14:00:00Z,A,1,,0\n")
+    with pytest.raises(SystemExit, match="missing quantity or price"):
+        tca.load_fills(tmp_path / "f.csv")
+    (tmp_path / "o.csv").write_text("order_id,side,target_qty,arrival_ts\nA,buy,0,2025-05-12T14:00:00Z\n")
+    with pytest.raises(SystemExit, match="target_qty must be > 0"):
+        tca.load_orders(tmp_path / "o.csv")
+    (tmp_path / "o.csv").write_text("order_id,side,target_qty,decision_ts,arrival_ts,end_ts\n"
+                                    "A,buy,1,,2025-05-12T14:00:00Z,\n")
+    o = tca.load_orders(tmp_path / "o.csv")                 # blank optional times: defaults, not errors
+    assert o.decision_ts.iloc[0] == o.arrival_ts.iloc[0] and pd.isna(o.end_ts.iloc[0])
+
+
+def test_vwap_window_holds_the_last_fill_when_end_is_the_last_fill():
+    """Without end_ts the window ends at the last fill: that fill's own print must be in the
+    market volume, or participation can exceed 100%."""
+    q = _quotes([(T0, 100.0)], half_spread=0.05)
+    tr = pd.DataFrame({"_ts": [T0 + pd.Timedelta(seconds=s) for s in (10, 20, 30)],
+                       "_p": [100.0, 100.2, 100.4], "_q": [1.0, 3.0, 3.0]})
+    o = _orders([("V", "buy", 6, T0, T0, pd.NaT)])
+    f = _fills([(T0 + pd.Timedelta(seconds=20), "V", 3, 100.2, 0.0),
+                (T0 + pd.Timedelta(seconds=30), "V", 3, 100.4, 0.0)])
+    oo = o.assign(side=tca.side_sign(o["side"]))
+    r = tca.shortfall(oo, f, tca.Market(quotes=q, trades=tr)).iloc[0]
+    assert r.market_volume == 7.0 and r.participation == pytest.approx(6 / 7)   # was 6 / 4 = 150%
 
 
 def test_one_bar_interval_vwap_equals_binance_kline():
