@@ -3,16 +3,15 @@
 
     python docs/media/make_highlights.py
 
+  backtest-equity       backtest-audit: the naive backtest's equity against the recomputed one
   ofi-same-vs-next      order-flow-imbalance: flow explains its own bar, not the next one
-  funding-settled-bar   funding-carry: the settled rate is in the bar that ENDS at the settlement
   sharpe-annualisation  performance-metrics: 252 vs 105,120 periods a year, with the 95% interval
 
 Every number on a chart is computed here, from Aperiodic's free sample (Binance BTC-USDT
 perpetual, 5m bars, May 2025, no key) loaded through the skills' own qsio.py, by the skills' own
-functions (ofi.py, settled_funding.py, metrics.py), and printed to stdout. qsio caches the
-sample under QUANT_SKILLS_CACHE (default ~/.cache/quant-skills) and downloads it when absent.
-Binance's settled funding history for the month is the committed test fixture
-tests/fixtures/backtest-audit/BTCUSDT-fundingRate-2025-05.csv.
+functions (audit_backtest.py and recompute_pnl.py, ofi.py, metrics.py), and printed to stdout.
+qsio caches the sample under QUANT_SKILLS_CACHE (default ~/.cache/quant-skills) and downloads it
+when absent.
 
 Fonts: the published PNGs use Mona Sans and JetBrains Mono (both SIL Open Font License). Set
 QS_FONT_DIR to a folder holding MonaSans-Regular.ttf, MonaSans-Bold.ttf and JetBrainsMono.ttf
@@ -36,26 +35,25 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 from matplotlib import font_manager  # noqa: E402
-from matplotlib.lines import Line2D  # noqa: E402
-from matplotlib.ticker import FuncFormatter, MaxNLocator  # noqa: E402
+from matplotlib.ticker import FixedLocator, FuncFormatter, MaxNLocator, NullLocator  # noqa: E402
 from PIL import Image  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = Path(__file__).resolve().parent
 SCRIPTS = [ROOT / "plugins/quant-microstructure/skills/order-flow-imbalance/scripts",
-           ROOT / "plugins/quant-crypto-perps/skills/funding-carry/scripts",
+           ROOT / "plugins/quant-foundations/skills/backtest-audit/scripts",
            ROOT / "plugins/quant-foundations/skills/performance-metrics/scripts"]
 for p in SCRIPTS:  # every copy of qsio.py is identical (tools/check.py fails if one drifts)
     sys.path.insert(0, str(p))
 
+import audit_backtest as ab  # noqa: E402
 import metrics  # noqa: E402
 import ofi  # noqa: E402
 import qsio  # noqa: E402
-import settled_funding as sf  # noqa: E402
+import recompute_pnl as rp  # noqa: E402
 
 SAMPLE = "btc-5m"
 DATA_LINE = "Binance BTC-USDT perpetual, 5m bars, May 2025, Aperiodic free sample"
-BINANCE_HISTORY = ROOT / "tests/fixtures/backtest-audit/BTCUSDT-fundingRate-2025-05.csv"
 
 THEMES = {
     "light": {"paper": "#f6f6f5", "ink": "#141414", "muted": "#5e6066", "rule": "#d0d6de",
@@ -170,7 +168,89 @@ def save(frame: Frame, name: str, mode: str) -> None:
           f"{path.stat().st_size / 1000:.0f} KB")
 
 
-# --------------------------------------------------------------------------- 1. order flow
+# --------------------------------------------------------------------------- 1. backtest
+def backtest_numbers() -> dict:
+    """The skill's own `audit_backtest.py --demo` inputs and recomputation: the naive backtest's
+    per-bar PnL, and rp.ledger with next-open fills, with and without the demo's costs."""
+    bars, target, funding, user, _ = ab.demo_inputs()
+    cap = 100_000.0
+    hs = bars["spread_bps_avg"].to_numpy(float) / 2  # the demo's half spread per bar
+    common = dict(interval="5m", execution="next-open", sizing="compound", capital=cap,
+                  funding=funding)
+    zero = rp.ledger(bars, target, fee_bps=0.0, half_spread_bps=0.0, **common)
+    real = rp.ledger(bars, target, fee_bps=5.0, half_spread_bps=hs, **common)
+    # Each bar's PnL is booked at the bar's close: equity is known at time + 5m.
+    t = pd.to_datetime(bars["time"], utc=True) + pd.Timedelta("5min")
+    paths = {}
+    for key, net in (("naive", user["net"].to_numpy(float)), ("zero", zero["net_pnl"].to_numpy(float)),
+                     ("real", real["net_pnl"].to_numpy(float))):
+        eq = cap + np.cumsum(net)
+        paths[key] = pd.Series(np.concatenate([[cap], eq]), index=[t.iloc[0] - pd.Timedelta("5min"), *t])
+    tot = {k: float(v.iloc[-1] / cap - 1) for k, v in paths.items()}
+    print("\n[backtest-equity] audit_backtest.demo_inputs + recompute_pnl.ledger (compound sizing, "
+          "capital 100,000)")
+    print(f"  naive backtest (each trade earns its signal bar's return, no costs): {tot['naive']:+.2%}")
+    print(f"  next-open fills, no fees or spread, funding booked: {tot['zero']:+.2%}")
+    print(f"  next-open fills, 5 bp fee, half the bar's average spread, funding: {tot['real']:+.2%}")
+    return {"paths": paths, "tot": tot, "cap": cap}
+
+
+def pct(x: float) -> str:
+    return minus(f"{x * 100:+,.0f}%")
+
+
+def money(v: float, _pos=None) -> str:
+    return f"${v / 1e6:g}M" if v >= 1e6 else f"${v / 1e3:g}k"
+
+
+def chart_backtest(d: dict, mode: str) -> None:
+    t = THEMES[mode]
+    tot = d["tot"]
+    f = Frame(5.45, t)
+    f.header(f"The backtest shows {pct(tot['naive'])}. Filled at the next bar, it loses "
+             f"{-tot['real'] * 100:.0f}%")
+    ax = f.axes(1.05, 1.35, 5.45, 2.75)
+    ax.set_yscale("log")
+    ax.set_ylim(9_000, 2_200_000)
+    ax.yaxis.set_major_locator(FixedLocator([10_000, 30_000, 100_000, 300_000, 1_000_000]))
+    ax.yaxis.set_minor_locator(NullLocator())
+    ax.yaxis.set_major_formatter(FuncFormatter(money))
+    ax.grid(axis="y", color=t["rule"], linewidth=0.8)
+    ax.set_axisbelow(True)
+    p = d["paths"]
+    start, end = p["naive"].index[0], p["naive"].index[-1]
+    ax.set_xlim(start, end)
+    ticks = [pd.Timestamp(f"2025-05-{day:02d}", tz="UTC") for day in (1, 8, 15, 22, 29)]
+    ax.set_xticks(ticks)
+    ax.set_xticklabels([f"{x.day} May" for x in ticks])
+    ax.axhline(d["cap"], color=t["muted"], linewidth=1.0, linestyle=(0, (2, 3)), zorder=1)
+    lines = [("naive", t["ink"], 1.6, "What the backtest shows"),
+             ("zero", t["muted"], 1.6, "Filled at the next open"),
+             ("real", t["signal"], 2.4, "Plus fees and the spread")]
+    for key, colour, width, _ in lines:
+        ax.plot(p[key].index, p[key].values, color=colour, linewidth=width, zorder=3,
+                solid_joinstyle="round")
+    # direct labels at the right end, in the figure's margin
+    for key, colour, _, label in lines:
+        y_end = p[key].values[-1]
+        ax.annotate(label, xy=(end, y_end), xytext=(12, 7), textcoords="offset points",
+                    ha="left", va="bottom", color=colour if key != "zero" else t["muted"],
+                    fontsize=BODY, annotation_clip=False)
+        ax.annotate(pct(tot[key]), xy=(end, y_end), xytext=(12, -5), textcoords="offset points",
+                    ha="left", va="top", color=colour, fontsize=BODY + 2, fontfamily=MONO,
+                    fontweight="bold", annotation_clip=False)
+    ax.set_ylabel("Equity, start $100k", color=t["muted"], labelpad=8)
+    f.note(4.62, "Long for one bar after a bar with net taker buying. The backtest books each trade "
+                 "at the return\nof the bar its signal came from. backtest-audit fills it at the next "
+                 "open and books\nthe settled funding, then adds a 5 bp fee and half the bar's "
+                 "average spread.")
+    save(f, "backtest-equity", mode)
+
+
+# --------------------------------------------------------------------------- 2. order flow
+N_GROUPS = 20
+
+
 def ofi_numbers() -> dict:
     """The skill's own `ofi.py bars --source aperiodic --sample btc-5m --horizons 1` path."""
     flow = qsio.fetch_aperiodic("flow", sample=SAMPLE)
@@ -180,205 +260,63 @@ def ofi_numbers() -> dict:
     bars = ofi.bar_bars(df, "close", interval, pd.Timedelta("0s"), [1])
     bars = ofi.add_flow_features(bars, "taker_buy_volume", "taker_sell_volume", 60)
     res = ofi.analyse(bars, "imbalance", [1], drop_empty=False)
-    panels = []
-    for col, reg in (("ret", res["contemporaneous"]), ("fwd_1", res["predictive"]["1"])):
-        d = bars[["imbalance", col]].replace([np.inf, -np.inf], np.nan).dropna()
-        # ofi.regress returns the slope but not the intercept; the OLS intercept follows from the
-        # slope and the means of the same rows, and is used only to draw the fitted line.
-        intercept = d[col].mean() - reg["slope"] * d["imbalance"].mean()
-        panels.append({"x": d["imbalance"].to_numpy(), "y_bp": d[col].to_numpy() * 1e4,
-                       "slope_bp": reg["slope"] * 1e4, "intercept_bp": intercept * 1e4, **reg})
-    pooled = np.abs(np.concatenate([p["y_bp"] for p in panels]))
-    q995 = float(np.percentile(pooled, 99.5))
-    lim = math.ceil(q995 / 10) * 10
-    for p in panels:
-        p["outside"] = int((np.abs(p["y_bp"]) > lim).sum())
+    same, nxt = res["contemporaneous"], res["predictive"]["1"]
+    # The chart draws group averages: the bars sorted by imbalance into equal-count groups. R2 is
+    # ofi.py's, over every bar.
+    d = bars[["imbalance", "ret", "fwd_1"]].replace([np.inf, -np.inf], np.nan).dropna()
+    g = pd.qcut(d["imbalance"].rank(method="first"), N_GROUPS, labels=False)
+    grp = d.groupby(g).agg(x=("imbalance", "mean"), same=("ret", "mean"), nxt=("fwd_1", "mean"),
+                           n=("imbalance", "size"))
+    grp[["same", "nxt"]] *= 1e4
     print("\n[ofi-same-vs-next] ofi.bar_bars + ofi.add_flow_features + ofi.analyse, feature "
           "'imbalance' = (taker_buy - taker_sell) / (taker_buy + taker_sell), latency 0")
-    for name, p in zip(("same bar (ret)", "next bar (fwd_1)"), panels):
-        print(f"  {name}: R2 {p['r2']:.4f} (raw {p['r2']:.6g}), n {p['n']:,}, slope "
-              f"{p['slope_bp']:.4f} bp per unit imbalance, HAC t {p['t']:.2f}, "
-              f"bars beyond +/-{lim} bp not drawn: {p['outside']}")
-    print(f"  y axis clip: 99.5th percentile of |log return| over both panels {q995:.2f} bp, "
-          f"rounded up to {lim} bp")
-    return {"panels": panels, "lim": lim, "q995": q995, "res": res}
+    print(f"  same bar: R2 {same['r2']:.4f} (raw {same['r2']:.6g}), n {same['n']:,}; next bar: R2 "
+          f"{nxt['r2']:.4f} (raw {nxt['r2']:.6g}), n {nxt['n']:,}")
+    print(f"  {N_GROUPS} groups of {grp['n'].min()} to {grp['n'].max()} bars ({len(d):,} bars); "
+          f"group averages, bp: same bar {grp['same'].min():.1f} to {grp['same'].max():.1f}, "
+          f"next bar {grp['nxt'].min():.1f} to {grp['nxt'].max():.1f}")
+    return {"grp": grp, "same": same, "nxt": nxt, "n": len(d)}
 
 
 def chart_ofi(d: dict, mode: str) -> None:
     t = THEMES[mode]
-    f = Frame(5.45, t)
+    grp = d["grp"]
+    f = Frame(5.6, t)
     f.header("Order flow explains the bar it is measured in, not the next one")
-    left_in, gap_in, w_in, top_in, h_in = 0.95, 0.45, 4.15, 1.6, 2.55
-    lim = d["lim"]
-    titles = ("The same bar's return", "The next bar's return")
-    for i, (p, ttl) in enumerate(zip(d["panels"], titles)):
-        ax = f.axes(left_in + i * (w_in + gap_in), top_in, w_in, h_in)
-        ax.axhline(0, color=t["rule"], linewidth=1.0, zorder=1)
-        ax.axvline(0, color=t["rule"], linewidth=1.0, zorder=1)
-        ax.scatter(p["x"], p["y_bp"], s=2.2, color=t["ink"], alpha=0.2, linewidths=0,
-                   rasterized=True, zorder=2)
-        xs = np.array([-0.9, 0.9])
-        ax.plot(xs, p["intercept_bp"] + p["slope_bp"] * xs, color=t["signal"], linewidth=2.4,
-                solid_capstyle="round", zorder=3)
-        ax.set_xlim(-0.9, 0.9)
-        ax.set_ylim(-lim, lim)
-        ax.set_xticks([-0.5, 0, 0.5])
-        ax.set_xticklabels([minus(f"{v:g}") for v in (-0.5, 0, 0.5)])
-        yt = [-lim, -lim / 2, 0, lim / 2, lim]
-        ax.set_yticks(yt)
-        ax.set_yticklabels([minus(f"{v:g}") for v in yt] if i == 0 else [])
-        ax.set_title(ttl, loc="left", fontsize=HEAD, fontweight="bold", color=t["ink"], pad=10)
-        box = {"boxstyle": "square,pad=0.2", "facecolor": t["paper"], "edgecolor": "none",
-               "alpha": 0.85}
-        inline(ax, 0.04, 0.96, [("R²  ", {"fontsize": 21, "fontweight": "bold",
-                                          "color": t["ink"], "bbox": box}),
-                                (f"{p['r2']:.4f}", {"fontsize": 21, "fontfamily": MONO,
-                                                    "color": t["ink"], "bbox": box})])
-        inline(ax, 0.04, 0.80, [(f"{p['n']:,} bars", {"color": t["muted"], "bbox": box})])
-        if i == 0:
-            ax.set_ylabel("Log return, bp", color=t["muted"], labelpad=8)
-    f.text(left_in + w_in + gap_in / 2, top_in + h_in + 0.43,
-           "Taker imbalance in the bar: (buy − sell) / (buy + sell)", ha="center")
-    l_out, r_out = (p["outside"] for p in d["panels"])
-    same = f"{l_out} bars in each panel lie" if l_out == r_out else \
-        f"{l_out} bars on the left and {r_out} on the right lie"
-    f.note(top_in + h_in + 0.92, f"The axes stop at ±{lim} bp; {same} beyond. "
-                                 "R² uses every bar. Fit and R² from ofi.py.")
+    ax = f.axes(1.05, 1.35, 5.45, 2.75)
+    ax.axhline(0, color=t["rule"], linewidth=1.0, zorder=1)
+    ax.axvline(0, color=t["rule"], linewidth=1.0, zorder=1)
+    ax.plot(grp["x"], grp["nxt"], color=t["muted"], linewidth=1.8, marker="o", markersize=5,
+            zorder=3)
+    ax.plot(grp["x"], grp["same"], color=t["signal"], linewidth=2.4, marker="o", markersize=6,
+            zorder=4)
+    lim = math.ceil(max(abs(grp["same"]).max(), abs(grp["nxt"]).max()) / 5) * 5
+    ax.set_ylim(-lim, lim)
+    ax.yaxis.set_major_locator(MaxNLocator(5, symmetric=True))
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: minus(f"{v:g}")))
+    ax.set_xlim(-0.6, 0.6)
+    ax.set_xticks([-0.5, -0.25, 0, 0.25, 0.5])
+    ax.set_xticklabels([minus(f"{v:g}") for v in (-0.5, -0.25, 0, 0.25, 0.5)])
+    ax.set_xlabel("Taker imbalance in the bar: (buy − sell) / (buy + sell)", color=t["muted"],
+                  labelpad=8)
+    ax.set_ylabel("Average log return, bp", color=t["muted"], labelpad=8)
+    last = grp.iloc[-1]
+    for key, colour, label, r2 in (("same", t["signal"], "The same bar's return", d["same"]["r2"]),
+                                   ("nxt", t["muted"], "The next bar's return", d["nxt"]["r2"])):
+        y = last[key]
+        ax.annotate(label, xy=(1, y), xycoords=("axes fraction", "data"), xytext=(12, 7),
+                    textcoords="offset points", ha="left", va="bottom",
+                    color=t["ink"] if key == "same" else t["muted"], fontsize=BODY,
+                    annotation_clip=False)
+        ax.annotate(f"R² {r2:.4f}", xy=(1, y), xycoords=("axes fraction", "data"),
+                    xytext=(12, -5), textcoords="offset points", ha="left", va="top",
+                    color=colour, fontsize=BODY + 2, fontfamily=MONO, fontweight="bold",
+                    annotation_clip=False)
+    per = int(round(d["n"] / N_GROUPS))
+    f.note(4.92, f"Five-minute bars sorted by imbalance into {N_GROUPS} groups of about {per}; each dot "
+                 f"is a group's average\nreturn. R² is ofi.py's, over all {d['same']['n']:,} bars. "
+                 "The same-bar fit is price impact, not a forecast.")
     save(f, "ofi-same-vs-next", mode)
-
-
-# --------------------------------------------------------------------------- 2. funding
-# The chart's window. In May 2025 the bar labelled at a settlement is never far from the bar that
-# ends there (at most 0.04 bp), so the chart zooms on two settlements where the gap is clear and of
-# opposite sign (+0.0302 and -0.0225 bp), and where the bar ending at the settlement equals
-# Binance's archived rate to float precision, so the numbers on the chart agree with each other.
-# The note under the chart gives the count over the 92 settlements of the month in the sample.
-CONTEXT = (pd.Timestamp("2025-05-17 20:00", tz="UTC"), pd.Timestamp("2025-05-19 20:00", tz="UTC"))
-ZOOM = [pd.Timestamp("2025-05-18 08:00", tz="UTC"), pd.Timestamp("2025-05-19 08:00", tz="UTC")]
-ZOOM_HALF = pd.Timedelta("40min")
-TOL = 1e-6  # settled_funding.py's default validation tolerance: 1e-6 = 0.01 bp
-
-
-def funding_numbers() -> dict:
-    bars = qsio.fetch_aperiodic("funding", sample=SAMPLE)
-    bar = qsio.interval_timedelta(qsio.FREE_SAMPLES[SAMPLE]["interval"])
-    sched, how = sf.load_venue_history(str(BINANCE_HISTORY), sf.DEFAULT_INTERVAL_H["binance"])
-    start, end = bars["time"].iloc[0], bars["time"].iloc[-1] + bar
-    sched = sched[(sched["settle_ts"] >= start) & (sched["settle_ts"] < end)].reset_index(drop=True)
-    m = sf.rebuild(bars, sched, bar, "time", "funding_rate", "funding_rate_update_frequency")
-    val = sf.validate(m, TOL)
-    cmp_ = m[m["rate"].notna() & m["venue_rate"].notna() & m["rate_labelled"].notna()]
-    labelled_ok = int(((cmp_["rate_labelled"] - cmp_["venue_rate"]).abs() < TOL).sum())
-    assert labelled_ok == round(val["labelled_bar_share_within_tol"] * len(cmp_))
-    print("\n[funding-settled-bar] settled_funding.load_venue_history + rebuild + validate")
-    print(f"  schedule: {how}; intervals (h: count) "
-          f"{sched['interval_h'].value_counts().to_dict()}; settlement hours UTC "
-          f"{sorted(sched['settle_ts'].dt.hour.unique().tolist())}; {len(sched)} settlements")
-    print(f"  bar ending at the settlement within {TOL:g} of Binance: {val['within_tol']} of "
-          f"{val['compared']} (max abs err {val['max_abs_err']:.2e}); bar labelled at it: "
-          f"{labelled_ok} of {len(cmp_)} ({val['labelled_bar_share_within_tol']:.1%})")
-    win = m[(m["settle_ts"] > CONTEXT[0]) & (m["settle_ts"] < CONTEXT[1])]
-    print("  settlements in the chart's window (bp per 8h): settled = bar ending there, "
-          "labelled = bar labelled there, binance = archive")
-    for r in win.itertuples():
-        print(f"    {r.settle_ts:%d %b %H:%M}  settled {r.rate * 1e4:.4f}  labelled "
-              f"{r.rate_labelled * 1e4:.4f}  binance {r.venue_rate * 1e4:.4f}  "
-              f"labelled - settled {(r.rate_labelled - r.rate) * 1e4:+.4f}  status {r.status}")
-    series = bars.set_index("time")["funding_rate"] * 1e4
-    return {"m": m, "val": val, "labelled_ok": labelled_ok, "n_cmp": len(cmp_),
-            "series": series, "bar": bar, "window": win}
-
-
-def _step(ax, s: pd.Series, bar: pd.Timedelta, **kw) -> None:
-    """Each bar drawn flat from its open to its close (left-labelled bars)."""
-    x = list(s.index) + [s.index[-1] + bar]
-    y = list(s.values) + [s.values[-1]]
-    ax.step(x, y, where="post", **kw)
-
-
-def chart_funding(d: dict, mode: str) -> None:
-    t = THEMES[mode]
-    f = Frame(5.625, t)
-    f.header("The bar labelled at a settlement holds the next period's estimate")
-    bar, series, m = d["bar"], d["series"], d["m"]
-    left_in, plot_w = 0.95, 8.75
-
-    # two days of the running estimate, with the settled rates
-    ax = f.axes(left_in, 1.2, plot_w, 0.85)
-    ctx = series[(series.index >= CONTEXT[0]) & (series.index < CONTEXT[1])]
-    for z in ZOOM:
-        ax.axvspan(z - ZOOM_HALF, z + ZOOM_HALF, color=t["rule"],
-                   alpha=0.6 if mode == "light" else 1.0, linewidth=0, zorder=0)
-    _step(ax, ctx, bar, color=t["muted"], linewidth=1.3, zorder=2)
-    win = d["window"]
-    ax.scatter(win["settle_ts"], win["rate"] * 1e4, s=34, color=t["signal"], zorder=3,
-               linewidths=0)
-    ax.text(0.008, 0.04, "5m running estimate", transform=ax.transAxes, color=t["muted"],
-            va="bottom", ha="left")
-    ax.set_xlim(CONTEXT[0], CONTEXT[1])
-    ax.set_ylim(0, 1.15)
-    ax.set_yticks([0, 0.5, 1.0])
-    ax.set_yticklabels(["0", "0.5", "1.0"])
-    ticks = pd.date_range(CONTEXT[0].ceil("12h"), CONTEXT[1], freq="12h")
-    ax.set_xticks(ticks)
-    ax.set_xticklabels([f"{x.day} {x:%b %H:%M}" for x in ticks])
-    ax.set_ylabel("bp per 8h", color=t["muted"], labelpad=8)
-
-    # what the two markers are
-    handles = [Line2D([], [], color=t["signal"], linewidth=3.2, marker="o", markersize=8,
-                      markeredgewidth=0),
-               Line2D([], [], color=t["muted"], linewidth=3.2, marker="o", markersize=8,
-                      markerfacecolor=t["paper"], markeredgecolor=t["muted"],
-                      markeredgewidth=1.8)]
-    f.fig.legend(handles, ["Settled: the bar ending at the settlement",
-                           "Next period's estimate: the bar labelled at it"],
-                 loc="upper left", bbox_to_anchor=(MARGIN_IN / WIDTH_IN, f.y(2.55)), ncol=2,
-                 frameon=False, fontsize=BODY, labelcolor=t["ink"], handlelength=1.8,
-                 handletextpad=0.6, columnspacing=2.2, borderaxespad=0, borderpad=0)
-
-    # 40 minutes either side of two settlements
-    zw, zgap = 4.1, 0.55
-    for i, T in enumerate(ZOOM):
-        row = m.loc[m["settle_ts"] == T].iloc[0]
-        settled, labelled = row["rate"] * 1e4, row["rate_labelled"] * 1e4
-        z = series[(series.index >= T - ZOOM_HALF) & (series.index < T + ZOOM_HALF)]
-        ax = f.axes(left_in + i * (zw + zgap), 3.3, zw, 1.4)
-        ax.axvline(T, color=t["muted"], linewidth=1.0, linestyle=(0, (3, 3)), zorder=1)
-        _step(ax, z, bar, color=t["muted"], linewidth=1.3, zorder=2)
-        ax.plot([T - bar, T], [settled, settled], color=t["signal"], linewidth=3.2,
-                solid_capstyle="butt", zorder=3)
-        ax.scatter([T - bar / 2], [settled], s=64, color=t["signal"], zorder=4, linewidths=0)
-        ax.plot([T, T + bar], [labelled, labelled], color=t["muted"], linewidth=3.2,
-                solid_capstyle="butt", zorder=3)
-        ax.scatter([T + bar / 2], [labelled], s=64, facecolor=t["paper"], edgecolor=t["muted"],
-                   linewidths=1.8, zorder=4)
-        lo, hi = float(z.min()), float(z.max())
-        ax.set_ylim(lo - 0.3 * (hi - lo), hi + 0.3 * (hi - lo))
-        ax.set_xlim(T - ZOOM_HALF, T + ZOOM_HALF)
-        xt = [T - pd.Timedelta("30min"), T, T + pd.Timedelta("30min")]
-        ax.set_xticks(xt)
-        ax.set_xticklabels([f"{x:%H:%M}" for x in xt])
-        ax.yaxis.set_major_locator(MaxNLocator(nbins=3))
-        ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:.2f}"))
-        ax.set_title(f"{T.day} {T:%B}, settlement at {T:%H:%M} UTC", loc="left", fontsize=HEAD,
-                     fontweight="bold", color=t["ink"], pad=10)
-        up = labelled > settled  # the path rises through the settlement: label away from it
-        ax.annotate(f"{settled:.4f}", xy=(T - bar / 2, settled), xytext=(-9, 7 if up else -7),
-                    textcoords="offset points", ha="right", va="bottom" if up else "top",
-                    fontfamily=MONO, fontsize=BODY + 1, fontweight="bold", color=t["ink"])
-        ax.annotate(f"{labelled:.4f}", xy=(T + bar / 2, labelled), xytext=(9, -7 if up else 7),
-                    textcoords="offset points", ha="left", va="top" if up else "bottom",
-                    fontfamily=MONO, fontsize=BODY + 1, color=t["muted"])
-        if i == 0:
-            ax.set_ylabel("bp per 8h", color=t["muted"], labelpad=8)
-    paid = " and ".join(f"{r.venue_rate * 1e4:.4f} bp{' paid' if k == 0 else ''} on "
-                        f"{r.settle_ts.day} {r.settle_ts:%B}"
-                        for k, r in enumerate(m[m["settle_ts"].isin(ZOOM)].itertuples()))
-    v = d["val"]
-    f.note(5.07, f"Binance's archive shows {paid}. Over {v['compared']} May\n"
-                 f"settlements, the bar ending at each matches it within 0.01 bp {v['within_tol']} "
-                 f"times; the labelled bar, {d['labelled_ok']}.")
-    save(f, "funding-settled-bar", mode)
 
 
 # --------------------------------------------------------------------------- 3. Sharpe
@@ -454,11 +392,11 @@ def chart_sharpe(d: dict, mode: str) -> None:
 
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
-    o, f, s = ofi_numbers(), funding_numbers(), sharpe_numbers()
+    b, o, s = backtest_numbers(), ofi_numbers(), sharpe_numbers()
     print()
     for mode in THEMES:
+        chart_backtest(b, mode)
         chart_ofi(o, mode)
-        chart_funding(f, mode)
         chart_sharpe(s, mode)
     return 0
 
