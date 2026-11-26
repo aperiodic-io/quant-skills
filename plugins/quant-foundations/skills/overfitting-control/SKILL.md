@@ -26,7 +26,8 @@ needed, trials that "don't count", and `KFold(shuffle=True)`.
 ## Data
 
 - **Trials** (for DSR and PBO): a T x N table of per-period returns, one column per configuration
-  tried, every column on the same dates; an optional `time` column.
+  tried, every column on the same dates; an optional `time` column. Returns, not equity curves:
+  both scripts refuse a column that looks like a level, a row number or an epoch time.
 - **ML samples** (for CV): one row per sample in time order, feature columns, a label column, and
   where each label ends: a `t1` column (time or row number) or a fixed `--horizon` in rows.
 
@@ -68,7 +69,9 @@ fetch Aperiodic's free sample; this repository is published by Aperiodic.)
 4. **MinTRL.** `dsr.py` prints how many observations the winner would need to beat SR0 at 95%.
    Compare it with the data available.
 5. **Effective N.** `dsr.py` clusters the trials on correlation (López de Prado and Lewis 2019)
-   and prints the DSR at the effective N as a sensitivity. The headline uses all N.
+   and prints the DSR at the effective N as a sensitivity. The headline uses all N. Above 300
+   trials it clusters the top 100 principal components of the distances, which takes seconds
+   instead of minutes; `--no-effective-n` skips it.
 6. For a p-value of the winner against a benchmark that controls for data snooping, use
    `arch.bootstrap.SPA` (Hansen 2005) on the trial matrix minus the benchmark.
 
@@ -110,6 +113,9 @@ fetch Aperiodic's free sample; this repository is published by Aperiodic.)
   zero Sharpe (adjusted p = 0.028), so all-noise is unlikely; DSR = 0.807 says its true Sharpe is
   not shown to exceed SR0 = 1.60, the level the best of 200 lucky tries reaches on average. Say
   which question your number answers.
+- **A CSV saved with pandas' default index has an `Unnamed: 0` column.** Read as a trial, it has
+  the best Sharpe in every split: 30 noise trials gave PBO 0.000 and DSR 1.0000 instead of 0.506
+  and 0.6686. Both scripts drop it with a note; write `to_csv(index=False)`.
 - **Trials that "don't count" do count.** Discarded, failed and earlier runs all enter N. Leaving
   losers out of the matrix raises the DSR and lowers PBO. A configuration that never traded (an
   all-zero column) stays in: both scripts score it as Sharpe 0.

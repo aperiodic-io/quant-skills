@@ -173,6 +173,7 @@ def test_purged_kfold_with_timestamps_matches_rows():
 
 
 def test_cpcv_splits_and_paths():
+    pytest.importorskip("skfolio")
     cv = purged_cv.cpcv(600, 6, 2, purge_rows=10, embargo_rows=10)
     assert cv.n_splits == math.comb(6, 2) == 15 and cv.n_test_paths == 5
     for train, tests in cv.split(np.zeros((600, 1))):
@@ -241,3 +242,69 @@ def test_bad_inputs_fail_with_a_message(tmp_path):
     df.drop(columns="time").to_csv(s, index=False)
     with pytest.raises(SystemExit, match="label start"):
         purged_cv.main(["--input", str(s), "--features", "f1", "--t1-col", "end", "--splits-only"])
+
+
+# ----------------------------------------------------------------------------- regressions (round 2)
+def test_a_saved_index_or_a_level_is_not_a_trial(tmp_path, capsys):
+    """pandas writes its row index into a CSV by default. pbo.py and dsr.py took 'Unnamed: 0' as a
+    trial: it has the best Sharpe in every split, so pure noise gave PBO 0.000 and DSR 1.0000."""
+    df = pd.DataFrame(np.random.default_rng(0).normal(0, 0.01, (1000, 30))).add_prefix("c")
+    f = tmp_path / "with_index.csv"
+    df.to_csv(f)
+    p = pbo.main(["--input", str(f)])
+    d = dsr.main(["--input", str(f), "--interval", "1d", "--no-effective-n"])
+    capsys.readouterr()
+    with_index = np.c_[np.arange(1000.0), df.to_numpy()]  # what the scripts used to read
+    t = dsr.from_trials(with_index)
+    was = (pbo.pbo(with_index, 16)["pbo"], dsr.evaluate(t["sr"], t["T"], t["n_trials"], t["sr_var"], t["skew"], t["kurt"])["dsr"])
+    print(f"30 noise trials saved with their index: PBO {p['pbo']:.3f}, DSR {d['dsr']:.4f}; "
+          f"with the index read as a trial, PBO {was[0]:.3f}, DSR {was[1]:.4f}")
+    assert f"{was[0]:.3f}" == "0.000" and f"{was[1]:.4f}" == "1.0000" and t["best_column"] == 0
+    assert p["n_configs"] == 30 and p["pbo"] > 0.3
+    assert d["best_trial"].startswith("c") and not d["passes_95"] and any("row index" in w for w in d["warnings"])
+    epoch = df.assign(ts=1_700_000_000 + 86400 * np.arange(1000))
+    for name, bad in (("equity", (1 + df).cumprod()), ("epoch", epoch), ("rownumber", df.assign(i=np.arange(1000)))):
+        g = tmp_path / f"{name}.csv"
+        bad.to_csv(g, index=False)
+        for main, extra in ((pbo.main, []), (dsr.main, ["--no-effective-n"])):
+            with pytest.raises(SystemExit, match="not per-period returns"):
+                main(["--input", str(g)] + extra)
+
+
+def test_effective_n_on_many_trials_reduces_the_distances_first():
+    rng = np.random.default_rng(0)
+    F = rng.normal(0, 0.01, (1095, 5))
+    M = np.repeat(F, 80, axis=1) + rng.normal(0, 0.004, (1095, 400))  # 400 trials, 5 families
+    e = dsr.effective_trials(M)
+    assert e["effective_n"] == 5 and "principal components" in e["method"]
+
+
+def test_dsr_reads_weekly_bars_as_52_a_year_on_either_calendar(tmp_path, capsys):
+    df = pd.DataFrame(np.random.default_rng(0).normal(0, 0.02, (300, 10))).add_prefix("c")
+    df.insert(0, "time", pd.date_range("2020-01-03", periods=300, freq="W-FRI", tz="UTC"))
+    f = tmp_path / "weekly.csv"
+    df.to_csv(f, index=False)
+    got = [dsr.main(["--input", str(f), "--calendar", c, "--no-effective-n"])["periods_per_year"] for c in ("24/7", "equity")]
+    capsys.readouterr()
+    assert got == [52, 52]  # were 52.14 and 36 (252 / 7)
+
+
+def test_label_ends_as_epoch_numbers_or_as_a_series_of_times(tmp_path, capsys):
+    n, h = 300, 5
+    t = pd.date_range("2025-01-01", periods=n, freq="h", tz="UTC")
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame({"time": t, "f1": rng.normal(size=n), "y": rng.integers(0, 2, n)})
+    df["end_s"] = ((t + pd.Timedelta(hours=h) - pd.Timestamp("1970-01-01", tz="UTC")) // pd.Timedelta("1s")).astype("int64")
+    f = tmp_path / "samples.csv"
+    df.to_csv(f, index=False)
+    epoch = purged_cv.main(["--input", str(f), "--t1-col", "end_s", "--splits-only"])
+    rows = purged_cv.main(["--input", str(f), "--horizon", str(h), "--splits-only"])
+    capsys.readouterr()
+    assert epoch["splits"] == rows["splits"]  # epoch seconds were read as row numbers: nothing left to train on
+    assert min(len(s["train"]) for s in epoch["splits"]) > 200
+    end = pd.Series(t + pd.Timedelta(hours=h), index=t)  # Lopez de Prado's convention: indexed by label start
+    a = list(purged_cv.PurgedKFold(5, t1=end, embargo=h).split())
+    b = list(purged_cv.PurgedKFold(5, t1=np.arange(n) + h, embargo=h).split())
+    assert all((x[0] == y[0]).all() and (x[1] == y[1]).all() for x, y in zip(a, b))
+    with pytest.raises(ValueError, match="t0"):  # was a numpy UFuncTypeError
+        purged_cv.PurgedKFold(5, t1=end.to_numpy(), embargo=h)

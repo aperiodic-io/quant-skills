@@ -11,9 +11,10 @@ Periods per year come from the bar interval (inferred from the time column, or -
 the calendar: 24/7 by default (365 days: 105,120 five-minute bars, 8,760 hours, 365 days), or
 --calendar equity (252 days). It is printed on every report. Nothing here uses a silent 252.
 
-What it reports: total return, CAGR only for a window of a year or more, volatility, Sharpe with
-an analytic 95% interval (Lo 2002 / Opdyke 2007, skew and kurtosis included) and a stationary
-block-bootstrap interval, Sharpe scaled by Lo's eta(q) for autocorrelation, Sortino (downside
+What it reports: total return, CAGR only for a window of a year or more (years from the
+timestamps, not the row count), volatility, Sharpe with an analytic 95% interval (Lo 2002 /
+Opdyke 2007, skew and kurtosis included) and a stationary block-bootstrap interval, Sharpe scaled
+by Lo's eta(q) for autocorrelation with a Newey-West interval (Lo 2002, non-IID), Sortino (downside
 deviation over all periods), max drawdown and the longest time under water, skew and raw
 kurtosis, hit rate, PSR and MinTRL. With quantstats and empyrical installed it checks that they
 agree once given the same periods, and --tearsheet writes the quantstats HTML with those periods.
@@ -107,6 +108,27 @@ def sharpe_se(sr: float, n: int, skew: float = 0.0, kurt: float = 3.0) -> float:
     return math.sqrt(v) if v > 0 else float("nan")
 
 
+def sharpe_se_hac(x, lags: int) -> float:
+    """Standard error of the per-period Sharpe for serially dependent returns: Lo (2002, non-IID
+    case), GMM on the moments (r - mu, (r - mu)^2 - sigma^2) with a Newey-West (Bartlett) long-run
+    covariance over `lags`. With lags = 0 it is the skew and raw-kurtosis formula above (population
+    moments, denominator n)."""
+    x = np.asarray(x, dtype=float)
+    n = len(x)
+    d = x - x.mean()
+    s2 = float(np.mean(d ** 2))
+    if not s2 > 0 or n < 3:
+        return float("nan")
+    m = np.column_stack([d, d ** 2 - s2])
+    S = m.T @ m / n
+    for k in range(1, min(int(lags), n - 1) + 1):
+        G = m[k:].T @ m[:-k] / n
+        S += (1.0 - k / (lags + 1.0)) * (G + G.T)
+    g = np.array([1.0 / math.sqrt(s2), -float(x.mean()) / (2.0 * s2 ** 1.5)])
+    v = float(g @ S @ g) / n
+    return math.sqrt(v) if v > 0 else float("nan")
+
+
 def psr(sr: float, n: int, skew: float = 0.0, kurt: float = 3.0, sr_star: float = 0.0) -> float:
     """Probabilistic Sharpe Ratio (Bailey and Lopez de Prado 2012). sr, sr_star PER PERIOD; kurt RAW."""
     se = sharpe_se(sr, n, skew, kurt)
@@ -139,7 +161,7 @@ def drawdowns(r: np.ndarray) -> dict:
     after = np.nonzero(eq[trough:] >= peak[trough])[0]
     rec = int(trough + after[0]) if len(after) and dd[trough] < 0 else None
     # longest spell under water, peak to recovery (or to the end if not recovered)
-    longest, ongoing, start = 0, False, None
+    longest, ongoing, start, span = 0, False, None, (0, 0)
     for i in range(1, len(eq)):
         if dd[i] < 0 and start is None:
             start = i - 1
@@ -147,17 +169,28 @@ def drawdowns(r: np.ndarray) -> dict:
             end_open = dd[i] < 0
             length = i - start
             if length > longest:
-                longest, ongoing = length, end_open
+                longest, ongoing, span = length, end_open, (start, i)
             start = None
     return {"max_drawdown": float(dd[trough]), "peak_index": peak_i, "trough_index": trough,
             "recovery_index": rec, "longest_underwater_periods": int(longest),
-            "longest_underwater_ongoing": bool(ongoing), "equity": eq}
+            "longest_underwater_ongoing": bool(ongoing), "longest_underwater_span": span, "equity": eq}
 
 
 def _moments(x: np.ndarray) -> tuple[float, float]:
     """Sample skew and RAW kurtosis (normal = 3), bias-corrected as pandas and quantstats do."""
     s = pd.Series(x)
     return float(s.skew()), float(s.kurt()) + 3.0
+
+
+def ljung_box_p(rhos, n: int) -> float:
+    """Ljung-Box p-value from autocorrelations rho_1..rho_L: Q = n (n + 2) sum rho_k^2 / (n - k),
+    chi-squared with L degrees of freedom. The same number as statsmodels' acorr_ljungbox, which
+    recomputes the autocorrelations without the FFT: 55 seconds on a year of 1-minute returns."""
+    from scipy.stats import chi2
+    rhos = np.asarray(rhos, dtype=float)
+    k = np.arange(1, len(rhos) + 1)
+    q = n * (n + 2.0) * float(np.sum(rhos ** 2 / (n - k)))
+    return float(chi2.sf(q, len(rhos)))
 
 
 def newey_west_lags(n: int) -> int:
@@ -198,14 +231,24 @@ def compute(r, ppy: float, times=None, interval_seconds: float | None = None, rf
         warn.append("the returns do not vary: Sharpe, its interval, PSR and the autocorrelation "
                     "are undefined (is the column constant, or all zero?)")
 
+    t = None
+    cagr_years, basis = years, "years = returns / periods per year"
     if times is not None and len(times) == n and interval_seconds:
-        t = pd.to_datetime(pd.Series(times), utc=True)
+        t = pd.to_datetime(pd.Series(times), utc=True).reset_index(drop=True)
         span_days = ((t.iloc[-1] - t.iloc[0]).total_seconds() + interval_seconds) / DAY
         out.update(start=str(t.iloc[0]), end=str(t.iloc[-1]), calendar_days=span_days)
         if abs(span_days / 365.0 - years) / years > 0.02:
+            # CAGR is growth per calendar year: when the rows do not fill the dates (missing
+            # bars, a wrong calendar), take the years from the dates; quantstats and empyrical
+            # count rows and inflate it
+            cagr_years, basis = span_days / 365.0, f"years from the dates ({span_days:.1f} days / 365), not the rows"
+            why = ("bars are missing (gaps), or the calendar is wrong" if years * 365 < span_days
+                   else "there are more bars than the calendar allows (e.g. holidays kept on an "
+                        "equity calendar), or the calendar is wrong")
             warn.append(f"{n} returns at {ppy:,.6g} a year are {years * 365:.1f} days, but the "
-                        f"timestamps span {span_days:.1f} days: bars are missing (gaps), or the "
-                        "calendar is wrong")
+                        f"timestamps span {span_days:.1f} days: {why}. CAGR and time under water "
+                        "use the dates; Sharpe and volatility use the rows as given (reindex with 0 "
+                        "where the strategy was flat)")
         if interval_seconds >= DAY and n > 20 and not (t.dt.day_of_week >= 5).any() and ppy > 300:
             warn.append("no weekend bars in a 24/7 calendar: if this is an equity series, pass "
                         "--calendar equity")
@@ -215,14 +258,18 @@ def compute(r, ppy: float, times=None, interval_seconds: float | None = None, rf
 
     total = float(np.prod(1.0 + r) - 1.0)
     out["total_return"] = total
-    if years >= min_years:
-        out["cagr"] = float((1.0 + total) ** (1.0 / years) - 1.0)
+    out.update(years_for_cagr=cagr_years, cagr_basis=basis)
+    if cagr_years >= min_years:
+        out["cagr"] = float((1.0 + total) ** (1.0 / cagr_years) - 1.0)
     else:
         out["cagr"] = None
-        out["cagr_note"] = (f"not annualised: the window is {years * 365:.0f} days, under "
+        out["cagr_note"] = (f"not annualised: the window is {cagr_years * 365:.0f} days, under "
                             f"{min_years * 365:.0f}; an annualised return from it is an extrapolation")
     out["volatility_annual"] = float(r.std(ddof=1) * math.sqrt(ppy))
     out["mean_return_per_period"] = float(r.mean())
+    if out["volatility_annual"] > 3.0 and np.abs(r).max() <= 1.0:
+        warn.append(f"annualised volatility of {out['volatility_annual']:.0%}: are these percent "
+                    "rather than decimals (0.5 meaning 0.5%)? Divide by 100")
 
     # Sharpe: per period, iid scaling, interval, and Lo's autocorrelation-aware scaling
     se = sharpe_se(sr, n, skew, kurt)
@@ -232,38 +279,52 @@ def compute(r, ppy: float, times=None, interval_seconds: float | None = None, rf
                sharpe_se_per_period=se,
                sharpe_ci95_annual=[(sr - z * se) * math.sqrt(ppy), (sr + z * se) * math.sqrt(ppy)])
     lags = acf_lags or newey_west_lags(n)
-    from statsmodels.stats.diagnostic import acorr_ljungbox
     from statsmodels.tsa.stattools import acf
     if sd > 0:
         rhos = acf(ex, nlags=lags, fft=True)[1:]
-        lb_p = float(acorr_ljungbox(ex, lags=[lags])["lb_pvalue"].iloc[0])
+        lb_p = ljung_box_p(rhos, n)
     else:
         rhos, lb_p = np.full(lags, np.nan), float("nan")
     eta = lo_eta(int(round(ppy)), rhos)
+    # Lo (2002) non-IID: a Newey-West standard error of the per-period Sharpe, and the annual
+    # Sharpe and its interval both scaled by eta(q) (eta treated as known)
+    se_hac = sharpe_se_hac(ex, lags) if sd > 0 else float("nan")
+    lo_ok = eta == eta and se_hac == se_hac
     out.update(acf_lags=lags, acf=[float(x) for x in rhos], ljung_box_p=lb_p,
                autocorrelation_significant=bool(lb_p < 0.05), lo_eta=eta,
-               sharpe_annual_lo=sr * eta if eta == eta else None)
+               sharpe_annual_lo=sr * eta if eta == eta else None,
+               sharpe_se_per_period_hac=se_hac,
+               sharpe_ci95_annual_lo=[(sr - z * se_hac) * eta, (sr + z * se_hac) * eta] if lo_ok else None)
     if lb_p < 0.05:
-        warn.append(f"returns are autocorrelated (Ljung-Box p = {lb_p:.3g} at {lags} lags): use the "
-                    "Lo-adjusted Sharpe and the bootstrap interval, not sqrt(periods) scaling")
+        warn.append(f"returns are autocorrelated (Ljung-Box p = {lb_p:.3g} at {lags} lags): quote the "
+                    "Lo-adjusted Sharpe with the interval on its row, not sqrt(periods) scaling; PSR "
+                    "and MinTRL assume independent returns (Newey-West versions are in the table)")
     if bootstrap and (n < 20 or not sd > 0):
         warn.append(f"no block-bootstrap interval: it needs at least 20 varying returns (have {n})")
     elif bootstrap:
         lo, hi, block = bootstrap_sharpe(ex, ppy, bootstrap, seed)
         out.update(sharpe_ci95_annual_bootstrap=[lo, hi], bootstrap_reps=bootstrap,
                    bootstrap_block=block)
+        if eta == eta:  # the same per-period draws, scaled like the Lo-adjusted point
+            out["sharpe_ci95_annual_lo_bootstrap"] = [lo / math.sqrt(ppy) * eta, hi / math.sqrt(ppy) * eta]
 
     dd_dev = downside_deviation(r, mar_p)
     out["sortino_annual"] = float((r.mean() - mar_p) / dd_dev * math.sqrt(ppy)) if dd_dev > 0 else None
     dd = drawdowns(r)
     out.update({k: v for k, v in dd.items() if k != "equity"})
-    if times is not None and len(times) == n:
-        t = pd.to_datetime(pd.Series(times), utc=True)
-        at = lambda j: None if j is None else ("start" if j == 0 else str(t.iloc[j - 1]))  # noqa: E731
-        out.update(peak_time=at(dd["peak_index"]), trough_time=at(dd["trough_index"]),
-                   recovery_time=at(dd["recovery_index"]))
     per_day = 365.0 / ppy  # calendar days per period
     out["longest_underwater_days"] = dd["longest_underwater_periods"] * per_day
+    if times is not None and len(times) == n:
+        tt = pd.to_datetime(pd.Series(times), utc=True).reset_index(drop=True)
+        at = lambda j: None if j is None else ("start" if j == 0 else str(tt.iloc[j - 1]))  # noqa: E731
+        out.update(peak_time=at(dd["peak_index"]), trough_time=at(dd["trough_index"]),
+                   recovery_time=at(dd["recovery_index"]))
+        if t is not None and dd["longest_underwater_periods"]:
+            # equity point j stands at the close of return j - 1 (0 = the start): count the
+            # calendar time between those points, so missing bars inside the spell count too
+            close = lambda j: t.iloc[0] if j == 0 else t.iloc[j - 1] + pd.Timedelta(seconds=interval_seconds)  # noqa: E731
+            a, b = dd["longest_underwater_span"]
+            out["longest_underwater_days"] = (close(b) - close(a)).total_seconds() / DAY
     out["calmar"] = (out["cagr"] / abs(dd["max_drawdown"])) if out["cagr"] is not None and dd["max_drawdown"] < 0 else None
 
     out.update(skew=skew, kurtosis_raw=kurt, kurtosis_excess=kurt - 3.0,
@@ -274,6 +335,14 @@ def compute(r, ppy: float, times=None, interval_seconds: float | None = None, rf
                psr_vs_benchmark=psr(sr, n, skew, kurt, sr_star))
     mtrl = min_trl(sr, skew, kurt, sr_star)
     out.update(min_trl_periods=mtrl, min_trl_days=mtrl * per_day if mtrl != float("inf") else None)
+    # the same two with the Newey-West variance per observation in place of the iid one
+    if se_hac == se_hac:
+        z95 = N01.inv_cdf(0.95)
+        mt_hac = 1.0 + n * se_hac ** 2 * (z95 / (sr - sr_star)) ** 2 if sr > sr_star else float("inf")
+        out.update(psr_vs_0_hac=float(N01.cdf(sr / se_hac)),
+                   psr_vs_benchmark_hac=float(N01.cdf((sr - sr_star) / se_hac)),
+                   min_trl_periods_hac=mt_hac,
+                   min_trl_days_hac=mt_hac * per_day if mt_hac != float("inf") else None)
 
     if split_weekend and times is not None and len(times) == n:
         wk = pd.to_datetime(pd.Series(times), utc=True).dt.day_of_week.to_numpy() >= 5
@@ -338,7 +407,10 @@ def library_check(r, ppy: float, rf: float = 0.0, times=None) -> dict:
 def tearsheet(r, ppy: float, path: str, times=None, rf: float = 0.0, title: str = "Strategy") -> str:
     """quantstats HTML tearsheet with the right periods. The exact call is the one to copy:
     qs.reports.html(returns, rf=rf, periods_per_year=ppy, output=path, title=title)."""
-    import quantstats as qs
+    try:
+        import quantstats as qs
+    except ImportError:
+        raise SystemExit("--tearsheet needs quantstats: pip install quantstats") from None
     logging.getLogger("matplotlib.font_manager").setLevel(logging.ERROR)
     s = _series(r, times)
     with warnings.catch_warnings():
@@ -365,7 +437,7 @@ def markdown(res: dict, provenance: str, how: str) -> str:
         L.append(f"{res['n_returns']:,} returns ({res['years_of_data'] * 365:.1f} days at this calendar).")
     L += [f"Annualisation: {how}.", "", "| Metric | Value | Note |", "|---|---|---|",
           f"| Total return (window) | {_pct(res['total_return'])} | compounded |"]
-    L.append(f"| CAGR | {_pct(res['cagr'])} | {res.get('cagr_note', 'years = returns / periods per year')} |")
+    L.append(f"| CAGR | {_pct(res['cagr'])} | {res.get('cagr_note', res['cagr_basis'])} |")
     L.append(f"| Volatility (annualised) | {_pct(res['volatility_annual'])} | |")
     ci = res["sharpe_ci95_annual"]
     note = f"95% CI [{ci[0]:.2f}, {ci[1]:.2f}] analytic (skew, kurtosis)"
@@ -376,7 +448,15 @@ def markdown(res: dict, provenance: str, how: str) -> str:
     if res.get("sharpe_if_252") is not None:
         L.append(f"| (Sharpe at a default of 252) | ({_num(res['sharpe_if_252'])}) | what a library left at "
                  "252 prints for these returns: wrong for this calendar |")
-    L.append(f"| Sharpe, Lo-adjusted | {_num(res['sharpe_annual_lo'])} | eta(q) = {_num(res['lo_eta'], 1)} "
+    lo_note = ""
+    if res.get("sharpe_ci95_annual_lo"):
+        c = res["sharpe_ci95_annual_lo"]
+        lo_note = f"95% CI [{c[0]:.2f}, {c[1]:.2f}] Newey-West"
+        if res.get("sharpe_ci95_annual_lo_bootstrap"):
+            b = res["sharpe_ci95_annual_lo_bootstrap"]
+            lo_note += f"; [{b[0]:.2f}, {b[1]:.2f}] block bootstrap"
+        lo_note += "; "
+    L.append(f"| Sharpe, Lo-adjusted | {_num(res['sharpe_annual_lo'])} | {lo_note}eta(q) = {_num(res['lo_eta'], 1)} "
              f"vs sqrt(q) = {math.sqrt(res['periods_per_year']):.1f}; Ljung-Box p = {res['ljung_box_p']:.3g} |")
     L.append(f"| Sortino (annualised) | {_num(res['sortino_annual'])} | downside deviation over all periods |")
     w = ("peak_time", "trough_time", "recovery_time") if "peak_time" in res else \
@@ -390,12 +470,16 @@ def markdown(res: dict, provenance: str, how: str) -> str:
     L.append(f"| Skew | {_num(res['skew'], 3)} | |")
     L.append(f"| Kurtosis (raw, normal = 3) | {_num(res['kurtosis_raw'], 3)} | excess = {_num(res['kurtosis_excess'], 3)} |")
     L.append(f"| Hit rate | {_pct(res['hit_rate'], 1)} | share of periods with a positive return |")
-    L.append(f"| PSR (true Sharpe > 0) | {_num(res['psr_vs_0'], 4)} | Bailey and Lopez de Prado (2012) |")
+    ac = res["autocorrelation_significant"] and "psr_vs_0_hac" in res
+    nw = lambda k, d=4: f"; Newey-West {_num(res[k], d)}" if ac else ""  # noqa: E731
+    L.append(f"| PSR (true Sharpe > 0) | {_num(res['psr_vs_0'], 4)} | Bailey and Lopez de Prado (2012){nw('psr_vs_0_hac')} |")
     if res["benchmark_sr_annual"]:
-        L.append(f"| PSR (true Sharpe > {res['benchmark_sr_annual']:g}) | {_num(res['psr_vs_benchmark'], 4)} | |")
+        L.append(f"| PSR (true Sharpe > {res['benchmark_sr_annual']:g}) | {_num(res['psr_vs_benchmark'], 4)} | "
+                 f"{nw('psr_vs_benchmark_hac').lstrip('; ')} |")
+    days = lambda x: "not reachable: Sharpe at or below the benchmark" if x is None else f"{x:,.0f} days"  # noqa: E731
     mt = res["min_trl_days"]
-    L.append(f"| MinTRL (95%, vs {res['benchmark_sr_annual']:g}) | "
-             f"{'not reachable: Sharpe at or below the benchmark' if mt is None else f'{mt:,.0f} days'} | track record needed |")
+    L.append(f"| MinTRL (95%, vs {res['benchmark_sr_annual']:g}) | {days(mt)} | track record needed"
+             f"{'; Newey-West ' + days(res['min_trl_days_hac']) if ac else ''} |")
     if "by_session" in res:
         b = res["by_session"]
         L.append(f"| Vol weekday / weekend | {_pct(b['weekday_vol_annual'])} / {_pct(b['weekend_vol_annual'])} | "
@@ -403,6 +487,10 @@ def markdown(res: dict, provenance: str, how: str) -> str:
     if res.get("library_check"):
         d = res["library_check"]["max_abs_diff"]
         L += ["", "Cross-check with the same periods: " + ", ".join(f"{k} max |diff| {v:.1e}" for k, v in d.items())]
+        qc = res["library_check"]["values"].get("quantstats", {}).get("cagr")
+        if qc is not None and res["cagr"] is not None and abs(qc - res["cagr"]) > 1e-9:
+            L[-1] += (f". CAGR differs on purpose: quantstats' cagr() counts rows (years = returns / "
+                      f"periods) and gives {qc:.2%}; over the dates it is {res['cagr']:.2%}")
     if res["warnings"]:
         L += ["", "Warnings:"] + [f"- {w}" for w in res["warnings"]]
     return "\n".join(L)

@@ -23,6 +23,7 @@ from math import comb
 import numpy as np
 
 import qsio
+from dsr import trial_matrix
 
 
 def _block_stats(M: np.ndarray, S: int):
@@ -116,11 +117,9 @@ def main(argv=None) -> dict:
         df = qsio.load_table(args.input, time_col=args.time_col)
     except (ValueError, FileNotFoundError) as e:
         raise SystemExit(str(e)) from None
-    M = df.drop(columns=[c for c in df.columns if c == args.time_col]).select_dtypes("number")
-    n0 = len(M)
-    M = M.dropna()
-    if len(M) < n0:
-        print(f"note: dropped {n0 - len(M)} rows with a missing return in some configuration")
+    M, notes = trial_matrix(df, args.time_col)  # refuses levels, index columns, epoch times
+    for note in notes:
+        print(f"note: {note}")
     if args.blocks < 2 or args.blocks % 2:
         raise SystemExit(f"--blocks must be an even number >= 2 (got {args.blocks})")
     if comb(args.blocks, args.blocks // 2) > 2_000_000:
