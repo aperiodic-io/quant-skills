@@ -1,7 +1,8 @@
 # aperiodic-data
 
 ```
-/plugin install aperiodic-data --marketplace aperiodic-io/quant-skills
+/plugin marketplace add aperiodic-io/quant-skills
+/plugin install aperiodic-data@quant-skills
 ```
 
 An optional connector to Aperiodic's point-in-time market data for crypto and real-world-asset

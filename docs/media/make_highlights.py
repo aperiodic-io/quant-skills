@@ -207,8 +207,9 @@ def chart_backtest(d: dict, mode: str) -> None:
     t = THEMES[mode]
     tot = d["tot"]
     f = Frame(5.45, t)
-    f.header(f"The backtest shows {pct(tot['naive'])}. Filled at the next bar, it loses "
-             f"{-tot['real'] * 100:.0f}%")
+    # The next-bar fill alone takes it to about zero; the costs of ~4,100 fills take the rest.
+    f.header(f"The backtest shows {pct(tot['naive'])}. Filled at the next bar, {pct(tot['zero'])}; "
+             f"with costs, {pct(tot['real'])}")
     ax = f.axes(1.05, 1.35, 5.45, 2.75)
     ax.set_yscale("log")
     ax.set_ylim(9_000, 2_200_000)
