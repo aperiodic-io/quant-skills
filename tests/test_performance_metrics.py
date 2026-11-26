@@ -231,3 +231,52 @@ def test_nvda_1h_weekend_vol_split(capsys):
           f"{b['weekend_vol_annual']:.0%}, ratio {b['weekend_to_weekday_vol']:.2f}")
     assert res["periods_per_year"] == 8760
     assert round(b["weekend_to_weekday_vol"], 2) == 0.23
+
+
+# ----------------------------------------------------------------------------- regressions
+def test_drawdown_peak_is_the_last_high_before_the_trough():
+    # equity 1, 1.1, 1.0, 1.1, 0.88: the max drawdown runs from the SECOND 1.1 (index 3)
+    dd = metrics.drawdowns(np.array([0.1, -0.1 / 1.1, 0.1, -0.2]))
+    assert dd["max_drawdown"] == pytest.approx(-0.2) and (dd["peak_index"], dd["trough_index"]) == (3, 4)
+
+
+def test_missing_equity_levels_keep_the_move_across_the_gap(tmp_path, capsys):
+    t = pd.date_range("2024-01-01", periods=400, freq="D", tz="UTC")
+    eq = np.cumprod(1 + np.random.default_rng(0).normal(0.001, 0.01, 400))
+    eq[100:105] = np.nan
+    f = tmp_path / "eq.csv"
+    pd.DataFrame({"time": t, "equity": eq}).to_csv(f, index=False)
+    res = metrics.main(["--input", str(f), "--equity-col", "equity", "--bootstrap", "0", "--no-library-check"])
+    capsys.readouterr()
+    assert res["total_return"] == pytest.approx(eq[-1] / eq[0] - 1, rel=1e-12)  # was 2 returns short
+    assert res["n_returns"] == 394
+
+
+def test_constant_short_unsorted_and_epoch_inputs_fail_cleanly(tmp_path, capsys):
+    t = pd.date_range("2024-01-01", periods=400, freq="D", tz="UTC")
+    f = tmp_path / "flat.csv"
+    pd.DataFrame({"time": t, "ret": np.zeros(400)}).to_csv(f, index=False)
+    res = metrics.main(["--input", str(f), "--bootstrap", "100"])  # crashed in the library check
+    assert any("do not vary" in w for w in res["warnings"])
+    f5 = tmp_path / "five.csv"
+    pd.DataFrame({"time": t[:5], "ret": [0.01, -0.02, 0.01, 0.0, 0.03]}).to_csv(f5, index=False)
+    res = metrics.main(["--input", str(f5)])  # the bootstrap raised on fewer than 11 rows
+    assert "sharpe_ci95_annual_bootstrap" not in res and any("bootstrap" in w for w in res["warnings"])
+    fu = tmp_path / "unsorted.csv"
+    pd.DataFrame({"time": t[::-1], "ret": np.zeros(400)}).to_csv(fu, index=False)
+    with pytest.raises(SystemExit, match="sorted"):
+        metrics.main(["--input", str(fu)])
+    ns = pd.Series(pd.to_datetime(np.arange(100) * 300, utc=True))  # epoch seconds read as ns
+    with pytest.raises(SystemExit, match="epoch"):
+        metrics.resolve_periods(ns)
+    with pytest.raises(SystemExit, match="not an interval"):
+        metrics.resolve_periods(None, interval="daily")
+    capsys.readouterr()
+
+
+def test_weekly_bars_are_52_on_either_calendar():
+    t = pd.Series(pd.date_range("2020-01-03", periods=200, freq="W-FRI", tz="UTC"))
+    got = [metrics.resolve_periods(t, calendar=c)[0] for c in ("24/7", "equity")]
+    print("weekly bars, periods a year (24/7, equity):", got, "| monthly:",
+          metrics.resolve_periods(pd.Series(pd.date_range("2015-01-31", periods=24, freq="ME", tz="UTC")))[0])
+    assert got == [52, 52]  # equity was 252 / 7 = 36

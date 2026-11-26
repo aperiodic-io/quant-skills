@@ -85,7 +85,10 @@ def effective_trials(M: np.ndarray, k_max: int = 40, seed: int = 0, min_silhouet
     N = M.shape[1]
     if N < 4:
         return {"effective_n": N, "method": "too few trials to cluster"}
-    C = np.corrcoef(M, rowvar=False)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        C = np.corrcoef(M, rowvar=False)
+    C = np.nan_to_num(C, nan=0.0)  # a column that never moves correlates with nothing
+    np.fill_diagonal(C, 1.0)
     D = np.sqrt(np.clip(0.5 * (1.0 - C), 0.0, None))
     best = (-np.inf, None, None)
     with warnings.catch_warnings():
@@ -103,7 +106,11 @@ def effective_trials(M: np.ndarray, k_max: int = 40, seed: int = 0, min_silhouet
     srs = []
     for c in np.unique(lab):
         X = M[:, lab == c]
-        w = 1.0 / X.var(axis=0, ddof=1)
+        v = X.var(axis=0, ddof=1)
+        if not (v > 0).any():
+            srs.append(0.0)
+            continue
+        w = np.where(v > 0, 1.0 / np.where(v > 0, v, 1.0), 0.0)
         rc = X @ (w / w.sum())
         srs.append(rc.mean() / rc.std(ddof=1))
     return {"effective_n": int(len(srs)), "mean_silhouette": mean_sil,
@@ -143,14 +150,20 @@ def evaluate(sr: float, T: int, n_trials: int, sr_var: float | None, skew: float
 
 
 def from_trials(M: np.ndarray, n_trials: int | None = None) -> dict:
-    """Per-period Sharpe of each column; the best one; V across trials; moments of the best."""
-    sr = M.mean(axis=0) / M.std(axis=0, ddof=1)
+    """Per-period Sharpe of each column; the best one; V across trials; moments of the best.
+    A column that never moves (a configuration that never traded) is a trial with Sharpe 0."""
+    mu, sd = M.mean(axis=0), M.std(axis=0, ddof=1)
+    flat = ~(sd > 0)
+    if (flat & (mu != 0)).any():
+        raise SystemExit(f"{int((flat & (mu != 0)).sum())} trial column(s) hold the same non-zero return "
+                         "every period: not a return series. Check the matrix")
+    sr = np.divide(mu, sd, out=np.zeros_like(mu), where=~flat)
     best = int(np.nanargmax(sr))
     x = pd.Series(M[:, best])
     n_file = M.shape[1]
     N = max(n_file, n_trials or 0)
     return {"best_column": best, "sr": float(sr[best]), "T": M.shape[0], "n_trials": N,
-            "n_in_file": n_file, "sr_var": float(np.var(sr, ddof=1)),
+            "n_in_file": n_file, "n_flat": int(flat.sum()), "sr_var": float(np.var(sr, ddof=1)),
             "skew": float(x.skew()), "kurt": float(x.kurt()) + 3.0}
 
 
@@ -186,6 +199,8 @@ def _per_year(args, times=None) -> float | None:
     if args.periods_per_year:
         return args.periods_per_year
     if args.interval:
+        if args.interval not in qsio.INTERVAL_SECONDS:
+            raise SystemExit(f"--interval {args.interval} is not one of {', '.join(qsio.INTERVAL_SECONDS)}")
         return qsio.periods_per_year(args.interval, args.calendar)
     if times is not None and len(times) > 2:
         sec = float(pd.Series(pd.to_datetime(times, utc=True)).diff().dt.total_seconds().median())
@@ -222,6 +237,8 @@ def main(argv=None) -> dict:
                              "--sr-units period. The formulas need the per-period Sharpe.")
         if not (args.n_obs and args.n_trials):
             raise SystemExit("summary mode needs --n-obs (T) and --n-trials (every configuration tried)")
+        if args.n_obs < 3 or args.n_trials < 1:
+            raise SystemExit("--n-obs must be at least 3 and --n-trials at least 1")
         ppy = _per_year(args)
         if args.sr_units == "annual" and not ppy:
             raise SystemExit("an annual Sharpe needs --periods-per-year (365 for daily 24/7 data, "
@@ -231,6 +248,8 @@ def main(argv=None) -> dict:
             warn.append(f"a per-period Sharpe of {sr} is very high: is it annualised?")
         var = args.sr_var
         if var is not None and (args.var_units or args.sr_units) == "annual":
+            if not ppy:
+                raise SystemExit("an annual --sr-var needs --periods-per-year or --interval")
             var = var / ppy
         kurt = args.kurt if args.kurt is not None else (args.excess_kurt + 3.0 if args.excess_kurt is not None else 3.0)
         check_kurtosis(args.skew, kurt)
@@ -240,7 +259,10 @@ def main(argv=None) -> dict:
         if not args.input:
             raise SystemExit("pass --input trials.parquet (T x N returns of every configuration tried), "
                              "or the summary: --sr, --sr-units, --n-obs, --n-trials")
-        df, provenance = qsio.load_table(args.input, time_col=args.time_col), f"your file {args.input}"
+        try:
+            df, provenance = qsio.load_table(args.input, time_col=args.time_col), f"your file {args.input}"
+        except (ValueError, FileNotFoundError) as e:
+            raise SystemExit(str(e)) from None
         times = df[args.time_col] if args.time_col in df.columns else None
         M = df.drop(columns=[c for c in df.columns if c == args.time_col]).select_dtypes("number")
         if M.shape[1] < 2:
@@ -255,6 +277,8 @@ def main(argv=None) -> dict:
         res = evaluate(t["sr"], t["T"], t["n_trials"], t["sr_var"], t["skew"], t["kurt"], ppy,
                        variance_note=f"measured across the {t['n_in_file']} trials in the file")
         res["best_trial"] = str(M.columns[t["best_column"]])
+        if t["n_flat"]:
+            warn.append(f"{t['n_flat']} trial(s) never moved (all zero): counted as trials with Sharpe 0")
         if t["n_trials"] > t["n_in_file"]:
             warn.append(f"{t['n_trials'] - t['n_in_file']} tried configurations are missing from the "
                         "file; their Sharpe ratios are assumed to vary like the ones present")

@@ -87,3 +87,53 @@ def test_eval_gappy_log_cagr_uses_the_calendar():
     assert re.search(grader("cagr"), good) and re.search(grader("max-drawdown"), good)
     for wrong in (qs_rows, qs_252, (1 + total) ** (252 / 731) - 1):
         assert not re.search(grader("cagr"), json.dumps({"cagr": wrong})), wrong
+
+
+def test_eval_prose_numbers_of_the_other_cases():
+    """The numbers the llm graders of 5m-tearsheet, daily-rf-empyrical and smoothed-monthly quote,
+    from each prompt's own generator."""
+    import math
+
+    import empyrical as ep
+    import quantstats as qs
+    from scipy.signal import lfilter
+    m = _metrics()
+    rng = np.random.default_rng(42)  # performance-metrics--5m-tearsheet
+    idx = pd.date_range("2025-05-01", periods=8640, freq="5min", tz="UTC")
+    r = m.compute(rng.normal(1.5e-5, 1.2e-3, len(idx)), 105120.0, times=pd.Series(idx), interval_seconds=300.0)
+    sr = r["sharpe_annual"]
+    alt = {p: round(sr * math.sqrt(p / 105120), 2) for p in (252, 365, 8760)}
+    cagr = (1 + r["total_return"]) ** (365 / 30) - 1
+    print(f"\n5m: Sharpe {sr:.2f} (at 252/365/8760: {alt}), CI {[round(x, 1) for x in r['sharpe_ci95_annual']]}, "
+          f"PSR {r['psr_vs_0']:.2f}, 30-day return {r['total_return']:.1%}, annualised {cagr:.0%}")
+    assert round(sr, 2) == 2.16 and alt == {252: 0.11, 365: 0.13, 8760: 0.62} and r["cagr"] is None
+    assert [round(x, 1) for x in r["sharpe_ci95_annual"]] == [-4.7, 9.0] and round(r["psr_vs_0"], 2) == 0.73
+    assert round(r["total_return"], 3) == 0.065 and round(cagr, 2) == 1.15
+
+    s = np.random.default_rng(5).normal(0.0015, 0.02, 730)  # performance-metrics--daily-rf-empyrical
+    rf_p = 1.04 ** (1 / 365) - 1
+    ours = m.compute(s, 365.0, rf=0.04)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        got = {"sortino": ep.sortino_ratio(s, required_return=rf_p, annualization=365),
+               "rf_as_per_period": ep.sharpe_ratio(s, risk_free=0.04),
+               "rf_as_per_period_365": ep.sharpe_ratio(s, risk_free=0.04, annualization=365),
+               "252_per_period_rf": ep.sharpe_ratio(s, risk_free=rf_p),
+               "qs_252": qs.stats.sharpe(pd.Series(s, index=pd.date_range("2023-01-01", periods=730, tz="UTC")), rf=0.04),
+               "no_rf": ep.sharpe_ratio(s, annualization=365)}
+    print("daily rf:", f"Sharpe {ours['sharpe_annual']:.2f}, Sortino {ours['sortino_annual']:.2f};",
+          {k: round(v, 2) for k, v in got.items()})
+    assert round(ours["sharpe_annual"], 2) == 1.09 and round(ours["sortino_annual"], 2) == 1.62
+    assert got["sortino"] == pytest.approx(ours["sortino_annual"], rel=1e-12)
+    assert round(got["rf_as_per_period"], 1) == -30.9 and round(got["rf_as_per_period_365"], 1) == -37.2
+    assert round(got["252_per_period_rf"], 2) == 0.91 and round(got["qs_252"], 2) == 0.87
+    assert round(got["no_rf"], 2) == 1.20
+
+    rng = np.random.default_rng(11)  # performance-metrics--smoothed-monthly
+    x = 0.006 + lfilter([1.0], [1.0, -0.5], rng.normal(0, 0.02, 120)) * np.sqrt(0.75)
+    mo = m.compute(x, 12.0)
+    lag1 = mo["sharpe_per_period"] * m.lo_eta(12, mo["acf"][:1])
+    print(f"monthly: lag-1 {mo['acf'][0]:.2f}, sqrt(12) Sharpe {mo['sharpe_annual']:.2f}, Lo ({mo['acf_lags']} lags) "
+          f"{mo['sharpe_annual_lo']:.2f}, Lo (lag 1 only) {lag1:.2f}")
+    assert round(mo["acf"][0], 2) == 0.42 and mo["acf_lags"] == 4 and mo["ljung_box_p"] < 0.05
+    assert round(mo["sharpe_annual"], 2) == 1.40 and round(mo["sharpe_annual_lo"], 2) == 0.90 and round(lag1, 2) == 1.05

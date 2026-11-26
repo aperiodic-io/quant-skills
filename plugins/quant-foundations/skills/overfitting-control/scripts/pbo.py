@@ -4,7 +4,7 @@
     python pbo.py --input trials.parquet               # T x N per-period returns, one column per configuration
     python pbo.py --input trials.parquet --blocks 10 --json pbo.json
 
-Bailey, Borwein, Lopez de Prado and Zhu (2015). The T rows are cut into S contiguous blocks (16 by
+Bailey, Borwein, Lopez de Prado and Zhu (2017). The T rows are cut into S contiguous blocks (16 by
 default; rows that do not divide evenly are dropped from the start). For each of the C(S, S/2) ways
 to call half the blocks in-sample: pick the configuration with the best in-sample Sharpe, find its
 rank out of sample, w = rank / (N + 1), logit = ln(w / (1 - w)). PBO is the share of splits where
@@ -36,9 +36,12 @@ def _block_stats(M: np.ndarray, S: int):
 
 
 def _sharpe(n, s1, s2):
+    """Per-period Sharpe from block sums. A configuration that did not move over the rows (never
+    traded) scores 0, not NaN: np.argmax would pick a NaN as the in-sample best."""
     mean = s1 / n[:, None]
     var = (s2 - n[:, None] * mean ** 2) / (n[:, None] - 1)
-    return mean / np.sqrt(var)
+    ok = var > 0
+    return np.divide(mean, np.sqrt(np.where(ok, var, 1.0)), out=np.zeros_like(mean), where=ok)
 
 
 def _avg_rank_of(values: np.ndarray, idx: np.ndarray) -> np.ndarray:
@@ -109,11 +112,23 @@ def main(argv=None) -> dict:
     p.add_argument("--blocks", type=int, default=16, help="even number of CSCV blocks S [16]")
     p.add_argument("--json", help="write the result (with all logits) as JSON here")
     args = p.parse_args(argv)
-    df = qsio.load_table(args.input, time_col=args.time_col)
-    M = df.drop(columns=[c for c in df.columns if c == args.time_col]).select_dtypes("number").dropna()
+    try:
+        df = qsio.load_table(args.input, time_col=args.time_col)
+    except (ValueError, FileNotFoundError) as e:
+        raise SystemExit(str(e)) from None
+    M = df.drop(columns=[c for c in df.columns if c == args.time_col]).select_dtypes("number")
+    n0 = len(M)
+    M = M.dropna()
+    if len(M) < n0:
+        print(f"note: dropped {n0 - len(M)} rows with a missing return in some configuration")
+    if args.blocks < 2 or args.blocks % 2:
+        raise SystemExit(f"--blocks must be an even number >= 2 (got {args.blocks})")
     if comb(args.blocks, args.blocks // 2) > 2_000_000:
         raise SystemExit(f"{args.blocks} blocks is {comb(args.blocks, args.blocks // 2):,} splits; use 16 or fewer")
-    res = pbo(M.to_numpy(dtype=float), args.blocks)
+    try:
+        res = pbo(M.to_numpy(dtype=float), args.blocks)
+    except ValueError as e:
+        raise SystemExit(f"{e} (the matrix has {M.shape[0]} complete rows x {M.shape[1]} numeric columns)") from None
     print(markdown(res, f"your file {args.input}"))
     if res["rows_per_block"] < 20:
         print(f"- Warning: only {res['rows_per_block']} rows per block; the Sharpe in each half is noisy. "

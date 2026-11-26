@@ -44,8 +44,8 @@ it on Aperiodic's free sample (no key, no signup; this repository is published b
    ```
 
    It infers the bar interval from `time` and uses a 365-day year by default (crypto and perps
-   trade 24/7): 105,120 periods for 5m, 8,760 for 1h, 365 for 1d. Equities: `--calendar equity`
-   (252 days). Anything else: `--periods-per-year N`. No time column: `--interval 5m`. If the
+   trade 24/7): 105,120 periods for 5m, 8,760 for 1h, 365 for 1d; weekly and monthly bars are 52
+   and 12 on either calendar. Equities: `--calendar equity` (252 days). Anything else: `--periods-per-year N`. No time column: `--interval 5m`. If the
    user said "daily" but the timestamps say otherwise, the script stops; ask which is true.
 2. **Get the returns right.** Simple returns compound; pass `--log-returns` if the column is log.
    Dollar PnL is not a return: divide by the capital at risk first. Percent columns (5 = 5%) are

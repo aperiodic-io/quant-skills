@@ -83,3 +83,30 @@ def test_pbo_cscv_trap():
     ok = f'{{"pbo": 0.2342, "best_variant": "{best}", "best_sharpe_annualised": {sr[best] * 365 ** 0.5:.4f}}}'
     bad = f'{{"pbo": 0.2342, "best_variant": "{best}", "best_sharpe_annualised": {sr[best] * 252 ** 0.5:.4f}}}'
     assert best_pat.search(ok) and not best_pat.search(bad)
+
+
+def test_parameter_sweep_and_best_of_200_numbers():
+    """overfitting-control--parameter-sweep and --best-of-200: the numbers their llm graders quote."""
+    import math
+
+    import dsr
+    rng = np.random.default_rng(3)  # the parameter-sweep prompt's generator
+    T, N = 1460, 100
+    market = rng.normal(0.0002, 0.02, T)
+    M = 0.4 * market[:, None] + rng.normal(0, 0.01, (T, N))
+    cols = [f"lb{lb}_th{th}" for lb in (5, 10, 20, 40, 60, 90, 120, 180, 240, 365)
+            for th in (0.0, 0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5)]
+    t = dsr.from_trials(M)
+    res = dsr.evaluate(t["sr"], t["T"], t["n_trials"], t["sr_var"], t["skew"], t["kurt"], 365.0)
+    p = pbo.pbo(M, 16)["pbo"]
+    print(f"\nsweep: best {cols[t['best_column']]}, Sharpe {res['sr_annual']:.2f} (t {t['sr'] * math.sqrt(T):.1f}), "
+          f"SR0 {res['sr0_annual']:.2f}, DSR {res['dsr']:.3f}, PBO {p:.3f}")
+    assert cols[t["best_column"]] == "lb240_th0.0" and round(res["sr_annual"], 2) == 1.51
+    assert round(t["sr"] * math.sqrt(T), 1) == 3.0 and round(res["sr0_annual"], 2) == 0.94
+    assert round(res["dsr"], 2) == 0.87 and not res["passes_95"] and round(p, 2) == 0.45
+
+    b = dsr.evaluate(2.1 / math.sqrt(365), 1095, 200, None, ppy=365.0)  # best-of-200
+    print(f"best of 200: SR0 {b['sr0_per_period']:.3f} a day ({b['sr0_annual']:.2f} a year), DSR {b['dsr']:.2f}, "
+          f"undeflated PSR {b['psr_vs_0_undeflated']:.4f}, MinTRL {b['min_trl_years_vs_sr0']:.1f} years")
+    assert round(b["sr0_per_period"], 3) == 0.084 and round(b["dsr"], 2) == 0.81
+    assert round(b["psr_vs_0_undeflated"], 4) == 0.9999 and round(b["min_trl_years_vs_sr0"], 1) == 10.8
