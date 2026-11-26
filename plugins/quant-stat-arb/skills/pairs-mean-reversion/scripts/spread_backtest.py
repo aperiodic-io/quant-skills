@@ -168,7 +168,11 @@ def main(argv: list[str] | None = None) -> int:
     warm = res.iloc[args.window:] if args.hedge == "trailing" else res
     parts = {"all": warm}
     if args.oos_start:
-        cut = pd.Timestamp(args.oos_start, tz="UTC")
+        try:
+            cut = pd.Timestamp(args.oos_start)
+        except ValueError:
+            raise SystemExit(f"--oos-start {args.oos_start!r} is not a time; use e.g. 2026-09-01") from None
+        cut = cut.tz_localize("UTC") if cut.tzinfo is None else cut.tz_convert("UTC")
         parts = {"in-sample": warm[warm.index < cut], "out-of-sample": warm[warm.index >= cut]}
     entries = int(((res["pos"] != 0) & (res["pos"].shift(1).fillna(0) != res["pos"])).sum())
     print(f"## Spread backtest: {args.a} vs {args.b}\n\n- Data: {prov}; {len(res)} bars; "

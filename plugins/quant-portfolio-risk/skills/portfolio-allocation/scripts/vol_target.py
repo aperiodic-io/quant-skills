@@ -3,12 +3,16 @@
 
   sigma_t   = sqrt(EWMA of r^2 over bars up to t-1)          (zero-mean, RiskMetrics style)
   w_t       = min(target_per_bar / sigma_t, max_leverage)     target_per_bar = target / sqrt(periods a year)
-  r_scaled  = w_t * r_t - cost * |w_t - w_t-1|                 w_t is set at the close of bar t-1
+  d_t       = e_t-1 (1 + r_t-1) / (1 + e_t-1 r_t-1)           the exposure after bar t-1 moved it
+  e_t       = w_t, or d_t when |w_t - d_t| < band x d_t        set at the close of bar t-1
+  r_scaled  = e_t * r_t - cost * |e_t - d_t|
 
-Bar t's return never enters its own weight. --window N swaps the EWMA for a rolling standard
-deviation of the N returns up to t-1, for when the user names that estimator. Periods a year come
-from the bar size on a 365-day calendar (qsio.periods_per_year); --calendar equity for
-session-traded assets. The first position is charged as a trade from flat.
+Bar t's return never enters its own weight. Turnover counts the trade back to target after the
+price moved the exposure, not only the change in target: at 5m bars that drift is most of it.
+--window N swaps the EWMA for a rolling standard deviation of the N returns up to t-1, for when
+the user names that estimator. Periods a year come from the bar size on a 365-day calendar
+(qsio.periods_per_year); --calendar equity for session-traded assets. The first position is
+charged as a trade from flat.
 
 Examples
   python3 vol_target.py --input bars.parquet --interval 1h --target 0.20
@@ -62,34 +66,46 @@ def rolling_sigma(r: pd.Series, window: int, same_bar: bool = False) -> pd.Serie
 
 
 def target_weights(r: pd.Series, target: float, ppy: float, hl_bars: float, cap: float,
-                   band: float = 0.0, warmup: int | None = None, same_bar: bool = False,
+                   warmup: int | None = None, same_bar: bool = False,
                    window: int | None = None) -> pd.Series:
+    """Target weight for each bar from returns up to t-1 (NaN during the warm-up)."""
     sig = rolling_sigma(r, window, same_bar) if window else ewma_sigma(r, hl_bars, same_bar)
     w = (target / np.sqrt(ppy)) / sig
     w = w.clip(upper=cap)
     warm = (window or int(np.ceil(hl_bars))) if warmup is None else warmup
     w.iloc[:warm] = np.nan
-    if band > 0:
-        vals, prev = w.to_numpy().copy(), np.nan
-        for i, v in enumerate(vals):
-            if np.isnan(v):
-                continue
-            if not np.isnan(prev) and abs(v - prev) / prev < band:
-                vals[i] = prev
-            prev = vals[i]
-        w = pd.Series(vals, index=w.index)
     return w
+
+
+def hold(w: pd.Series, r: pd.Series, band: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+    """Exposure held over each bar, and the trade at the close before it. Between trades the
+    exposure drifts with the price; a trade restores the target, and with a band only when the
+    drifted exposure is more than `band` (relative) away from it. Flat during the warm-up."""
+    tgt = np.nan_to_num(w.to_numpy(dtype="float64"), nan=0.0)
+    rv = r.to_numpy(dtype="float64")
+    held, trade = np.empty(len(tgt)), np.empty(len(tgt))
+    e = 0.0
+    for i in range(len(tgt)):
+        if i:
+            g = 1 + e * rv[i - 1]
+            d = e * (1 + rv[i - 1]) / g if g > 0 else 0.0      # g <= 0: the equity is gone
+        else:
+            d = 0.0
+        keep = band > 0 and d != 0 and tgt[i] != 0 and abs(tgt[i] - d) < band * abs(d)
+        e = d if keep else tgt[i]
+        held[i], trade[i] = e, abs(e - d)
+    return held, trade
 
 
 def run(r: pd.Series, target: float, ppy: float, hl_bars: float, cap: float, band: float,
         cost_bps: float, warmup: int | None = None, same_bar: bool = False,
         window: int | None = None) -> dict:
-    w = target_weights(r, target, ppy, hl_bars, cap, band, warmup, same_bar, window)
-    held = w.fillna(0.0)                 # flat during the warm-up, so the first position is a trade
-    turn = held.diff().abs().fillna(held.abs())
-    scaled = (w * r - turn * cost_bps / 1e4).dropna()
+    w = target_weights(r, target, ppy, hl_bars, cap, warmup, same_bar, window)
+    e, tr = hold(w, r, band)             # flat during the warm-up, so the first position is a trade
+    held, turn = pd.Series(e, index=r.index), pd.Series(tr, index=r.index)
+    scaled = (held * r - turn * cost_bps / 1e4)[w.notna()]
     rr = r.loc[scaled.index]
-    ww = w.loc[scaled.index]
+    ww = held.loc[scaled.index]
     ann_vol = float(scaled.std(ddof=1) * np.sqrt(ppy))
     mu = float(scaled.mean() * ppy)
     return {
@@ -98,12 +114,13 @@ def run(r: pd.Series, target: float, ppy: float, hl_bars: float, cap: float, ban
         "underlying_vol": float(rr.std(ddof=1) * np.sqrt(ppy)),
         "ann_return": mu, "sharpe": mu / ann_vol if ann_vol else float("nan"),
         "mean_leverage": float(ww.mean()), "max_leverage": float(ww.max()),
-        "share_at_cap": float((ww >= cap - 1e-12).mean()),
+        "share_at_cap": float((w.loc[scaled.index] >= cap - 1e-12).mean()),
         "turnover_per_year": float(turn.loc[scaled.index].sum() / len(scaled) * ppy),
         "cost_drag_per_year": float(turn.loc[scaled.index].sum() * cost_bps / 1e4 / len(scaled) * ppy),
         "worst_bar_scaled": float(scaled.min()),
         "worst_bar_underlying_at_cap": float(rr.min() * cap),
         "weights": w,
+        "held": held,
         "scaled": scaled,
     }
 
@@ -122,7 +139,9 @@ def main(argv=None) -> int:
                     help="use a rolling standard deviation of this many bars instead of the EWMA "
                          "(only when the user specifies one; still ends at t-1)")
     ap.add_argument("--max-leverage", type=float, default=2.0, help="cap on the weight (default 2)")
-    ap.add_argument("--band", type=float, default=0.0, help="skip rebalances smaller than this relative change")
+    ap.add_argument("--band", type=float, default=0.0,
+                    help="trade only when the drifted exposure is more than this relative distance "
+                         "from target (0.1 = 10%%)")
     ap.add_argument("--cost-bps", type=float, default=0.0, help="cost per unit of turnover, bps")
     ap.add_argument("--show-lookahead", action="store_true",
                     help="also print what a same-bar estimator (look-ahead) would have reported")
@@ -186,11 +205,11 @@ def main(argv=None) -> int:
         lines += ["", f"Look-ahead (sigma_t includes r_t; never use): realised vol {la['realised_vol']:.2%}, "
                   f"Sharpe {la['sharpe']:.2f}, worst bar {la['worst_bar_scaled']:.2%}; past-only: Sharpe "
                   f"{res['sharpe']:.2f}, worst bar {res['worst_bar_scaled']:.2%}."]
-        res["lookahead"] = {k: v for k, v in la.items() if k not in ("weights", "scaled")}
+        res["lookahead"] = {k: v for k, v in la.items() if k not in ("weights", "held", "scaled")}
     lines.append("\nHand the targeted return series to performance-metrics for Sharpe and drawdowns.")
     print("\n".join(lines))
     if args.json:
-        out = {k: v for k, v in res.items() if k not in ("weights", "scaled")}
+        out = {k: v for k, v in res.items() if k not in ("weights", "held", "scaled")}
         out.update({"data": prov, "interval": interval, "periods_per_year": ppy, "halflife": args.halflife})
         with open(args.json, "w") as fh:
             json.dump(out, fh, indent=2, default=float)

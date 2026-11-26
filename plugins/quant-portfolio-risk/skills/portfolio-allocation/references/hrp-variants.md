@@ -36,13 +36,19 @@ Steps 1, 3, 4 and 5 on d itself, skipping step 2. This is what you get from:
   optimal_ordering=False))`;
 - most from-scratch implementations that call `linkage(squareform(d), 'single')`.
 
+- PyPortfolioOpt's `HRPOpt` (`linkage(squareform(d), 'single')`, leaves from `to_tree`, the paper's
+  bisection), where it still runs: on current scipy it stops with an AttributeError, because it
+  reads `scipy.cluster.hierarchy._LINKAGE_METHODS`, a private name scipy has dropped.
+
 It is a reasonable portfolio, but it is not the paper's, and on the paper's example it lands up to
 7.83 pp per asset away from Exhibit 7.
 
 ## skfolio's default
 
-`HierarchicalRiskParity()` uses Ward linkage with optimal leaf ordering (and its own defaults for
-distance and risk measure). Report it as "skfolio default HRP", never as López de Prado's.
+`HierarchicalRiskParity()` uses Ward linkage with optimal leaf ordering. Its distance is d (the
+Pearson distance, not d-tilde) and its risk measure and bisection are the paper's (variance;
+halves of the ordered list), so the linkage, the ordering and the missing d-tilde are what move the
+weights. Report it as "skfolio default HRP", never as López de Prado's.
 `allocate.py --compare-skfolio` prints it beside the chosen variant with the largest per-asset gap.
 
 ## Reproducing the paper inside skfolio

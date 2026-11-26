@@ -86,12 +86,24 @@ def erc(cov: np.ndarray, budget: np.ndarray | None = None, tol: float = 1e-15, m
         g = cov @ y - b / y
         if np.max(np.abs(g)) < tol:
             break
-        step = np.linalg.solve(cov + np.diag(b / y ** 2), g)
+        try:
+            step = np.linalg.solve(cov + np.diag(b / y ** 2), g)
+        except np.linalg.LinAlgError:  # the same unbounded case, caught earlier by some numpy builds
+            break
         t = 1.0
         while np.any(y - t * step <= 0):
             t /= 2
         y = y - t * step
-    return y / y.sum()
+    w = y / y.sum()
+    with np.errstate(all="ignore"):
+        err = float(np.abs(risk_contributions(w, cov) - b).max())
+    if not err < 1e-8:
+        # A singular covariance with a long-only zero-variance mix (a hedged basket, or fewer rows
+        # than assets) makes the problem unbounded: no portfolio has these risk shares.
+        raise ValueError(f"ERC did not converge (risk shares off by {err:.2g}): the covariance is "
+                         "singular or nearly so, e.g. one asset is a hedged mix of others or there "
+                         "are too few rows; drop the redundant asset or use --cov ledoit-wolf")
+    return w
 
 
 def correlation_distance(corr: np.ndarray) -> np.ndarray:
@@ -205,6 +217,12 @@ def load_panel(args) -> tuple[pd.DataFrame, str]:
         raise SystemExit(f"{df.shape[1]} numeric asset column(s): allocation needs at least two")
     if prices:
         df = df.pct_change(fill_method=None).iloc[1:]
+    else:
+        vals = df.to_numpy(dtype="float64")
+        if np.nanmin(vals) > 0 and np.nanmedian(vals) > 0.5:   # returns change sign; prices do not
+            raise SystemExit(f"every value is positive and the median is {np.nanmedian(vals):,.4g}: "
+                             "these look like prices. Pass --prices (simple returns are computed), "
+                             "or give a returns panel.")
     n0 = len(df)
     holes = df.isna().mean()
     df = df.dropna()
@@ -214,9 +232,9 @@ def load_panel(args) -> tuple[pd.DataFrame, str]:
               f"(most missing: {', '.join(f'{k} {v:.0%}' for k, v in worst.items())}); weights use "
               "common timestamps only. A session-traded asset next to 24/7 ones loses its nights "
               "and weekends here: say so in the report.", file=sys.stderr)
-    if len(df) < 2 * df.shape[1]:
-        raise SystemExit(f"{len(df)} rows for {df.shape[1]} assets: too few for a covariance; "
-                         "add history or use --cov ledoit-wolf with care")
+    if len(df) < 3 or (getattr(args, "cov", "sample") == "sample" and len(df) < 2 * df.shape[1]):
+        raise SystemExit(f"{len(df)} rows for {df.shape[1]} assets: too few for a sample covariance; "
+                         "add history or use --cov ledoit-wolf (and report its shrinkage)")
     flat = [str(c) for c in df.columns if df[c].std() == 0]
     if flat:
         raise SystemExit(f"zero-variance column(s) {flat}: inverse-variance weights are undefined; "
@@ -234,6 +252,10 @@ def rolling(ret: pd.DataFrame, method: str, lookback: int, every: int, cov_kind:
     if not 2 <= lookback < n_t or every < 1:
         raise SystemExit(f"--lookback {lookback} and --rebalance {every} with {n_t} rows: need "
                          "2 <= lookback < rows and rebalance >= 1")
+    if cov_kind == "sample" and lookback < 2 * n:
+        raise SystemExit(f"--lookback {lookback} for {n} assets: a sample covariance needs at least "
+                         f"{2 * n} rows (fewer than {n + 1} make it singular, and ERC can then fail); "
+                         "lengthen --lookback or use --cov ledoit-wolf")
     port, w_hist, turn = [], [], []
     w = None
     for t in range(lookback, n_t):
@@ -243,7 +265,10 @@ def rolling(ret: pd.DataFrame, method: str, lookback: int, every: int, cov_kind:
                 flat = [str(c) for c, v in zip(ret.columns, np.diag(cov)) if v <= 0]
                 raise SystemExit(f"zero variance for {flat} in the {lookback} bars before "
                                  f"{ret.index[t]}: lengthen --lookback or drop the asset")
-            target = weights(method, cov, None, variant)
+            try:
+                target = weights(method, cov, None, variant)
+            except ValueError as exc:
+                raise SystemExit(f"rebalance at {ret.index[t]}: {exc}") from None
             tw = float(np.abs(target - w).sum()) if w is not None else float(np.abs(target).sum())
             turn.append(tw)
             cost = tw * cost_bps / 1e4
@@ -281,6 +306,9 @@ def main(argv=None) -> int:
     ret, prov = load_panel(args)
     ppy = qsio.periods_per_year(args.interval, args.calendar)
     methods = [m.strip() for m in args.methods.split(",") if m.strip()]
+    unknown = [m for m in methods if m not in METHODS]
+    if unknown or not methods:
+        raise SystemExit(f"--methods {args.methods!r}: choose from {', '.join(METHODS)}")
     assets = list(ret.columns)
     out = {"data": prov, "assets": assets, "rows": int(len(ret)), "periods_per_year": ppy,
            "cov": args.cov, "hrp_variant": args.hrp_variant}
@@ -311,7 +339,10 @@ def main(argv=None) -> int:
         lines.append("One-shot weights on the whole sample: in-sample. For a backtest use --lookback.")
         table = {}
         for m in methods:
-            table[m] = weights(m, cov, corr, args.hrp_variant)
+            try:
+                table[m] = weights(m, cov, corr, args.hrp_variant)
+            except ValueError as exc:
+                raise SystemExit(f"{m}: {exc}") from None
         if args.compare_skfolio and "hrp" in methods:
             sk = skfolio_default_hrp(ret.to_numpy())
             if sk is not None:
@@ -326,8 +357,8 @@ def main(argv=None) -> int:
         lines.append("| max risk share | " + " | ".join(f"{rc[m].max():.1%}" for m in table) + " |")
         if "hrp skfolio default" in table:
             gap = np.abs(table["hrp skfolio default"] - table["hrp"]).max()
-            lines.append(f"\nskfolio's default HRP differs from {args.hrp_variant} by up to {gap:.2%} per asset: "
-                         "name the variant you report.")
+            lines.append(f"\nskfolio's default HRP differs from {args.hrp_variant} by up to {gap * 100:.2f} pp per "
+                         "asset: name the variant you report.")
         out["weights"] = {m: dict(zip(assets, w.tolist())) for m, w in table.items()}
         out["risk_contributions"] = {m: dict(zip(assets, v.tolist())) for m, v in rc.items()}
         out["ann_vol_in_sample"] = vols

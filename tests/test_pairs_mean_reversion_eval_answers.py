@@ -2,7 +2,7 @@
 
 Each test reads the case's own data file, computes the numbers its graders expect with the skill's
 scripts and with independent lines (numpy OLS residuals, the ADF t-statistic by hand, MacKinnon's
-p-value surface, Johansen), and checks the graders' patterns accept those numbers and reject the
+asymptotic p-value surface, Johansen, Phillips-Ouliaris Pz), and checks the graders' patterns accept those numbers and reject the
 wrong ones. Offline. Run with -s to see the numbers.
 """
 from __future__ import annotations
@@ -34,7 +34,8 @@ def grader_pattern(case: str, grader: str) -> re.Pattern:
 
 def _eg_by_hand(y: np.ndarray, x: np.ndarray) -> tuple[float, float]:
     """Engle-Granger without coint(): numpy OLS residuals, the ADF t-statistic recomputed by hand
-    at the lag AIC picks, and MacKinnon's (2010) p-value for two series with a constant."""
+    at the lag AIC picks, and MacKinnon's (1994) asymptotic p-value for two series with a constant
+    (what coint prints; its critical values are MacKinnon's 2010 finite-sample ones)."""
     X = np.column_stack([np.ones_like(x), x])
     e = y - X @ np.linalg.lstsq(X, y, rcond=None)[0]
     with warnings.catch_warnings():
@@ -70,6 +71,9 @@ def test_one_way_coint_trap():
     assert round(ab["p"], 4) == 0.0198 and round(ba["p"], 4) == 0.4689
     assert round(ab["t"], 2) == -3.67 and round(ba["t"], 2) == -2.11
     assert r["verdict"].startswith("fragile")
+    pz = r["phillips_ouliaris_pz"]
+    print(f"Phillips-Ouliaris Pz {pz['stat']:.2f}, p {pz['p']:.4f}: does not settle it for cointegration")
+    assert round(pz["p"], 4) == 0.5259 and pz["p"] > 0.05
     assert round(j.lr1[0], 2) == 14.44 and round(j.cvt[0, 1], 2) == 15.49 and j.lr1[0] < j.cvt[0, 1]
     assert round(r["naive_adf_on_residuals"]["p_wrong"], 4) == 0.0045
 
@@ -106,5 +110,6 @@ def test_eg_critical_values_regex_accepts_script_precision():
     for a, b in ((r["eg_a_on_b"]["p"], r["eg_b_on_a"]["p"]), (lv["eg_a_on_b"]["p"], lv["eg_b_on_a"]["p"])):
         for fmt in ("{:.3f}", "{:.4f}"):
             assert pat.search(f"A on B p = {fmt.format(a)}; B on A p = {fmt.format(b)}"), (a, b, fmt)
+    assert r["verdict"] == "not cointegrated" and round(r["phillips_ouliaris_pz"]["p"], 4) == 0.1517
     wrong = r["naive_adf_on_residuals"]["p_wrong"]
     assert not pat.search(f"ADF on the residuals: p = {wrong:.4f}, so cointegrated at 5%")

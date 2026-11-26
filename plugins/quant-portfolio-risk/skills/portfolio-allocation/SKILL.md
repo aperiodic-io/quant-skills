@@ -66,9 +66,12 @@ so it reads your own panel only.
    reporting HRP or comparing with a library). `--hrp-variant direct` is what most libraries
    compute.
 5. **Covariance.** Sample by default (it is what the HRP paper uses). With few rows per asset use
-   `--cov ledoit-wolf` and report the shrinkage intensity the script prints.
-6. **Costs.** Rebalance turnover times `--cost-bps`; a rebalance band trades less for a slightly
-   looser fit to the target.
+   `--cov ledoit-wolf` and report the shrinkage intensity the script prints. A rolling sample
+   covariance needs at least twice as many bars as assets; ERC stops with a message when the
+   covariance is singular (an asset that is a hedged mix of others), instead of returning noise.
+6. **Costs.** Turnover times `--cost-bps`, where turnover includes trading the exposure back to
+   target after the price moved it; a rebalance band (`vol_target.py --band`) leaves the exposure
+   to drift inside it and trades less for a slightly looser fit to the target.
 7. **Hand the return series on.** Sharpe, drawdowns and their uncertainty come from
    `performance-metrics`; choosing between methods on one path is a selection problem for
    `overfitting-control`.
@@ -83,7 +86,7 @@ so it reads your own panel only.
   `optimal_ordering=False` is 7.83 pp away: it equals the `direct` variant (clustering on d) to
   3e-17. Give skfolio the d-tilde distance and it matches the paper to 3e-17.
 - **Unnamed variants.** On a 10-asset factor example, skfolio's default and the `direct` variant
-  differ by up to 10.40% per asset, and `direct` and the paper by up to 11.77%. Always state
+  differ by up to 10.40 pp per asset, and `direct` and the paper by up to 11.77 pp. Always state
   linkage, distance (d or d-tilde), leaf ordering and risk measure.
 - **Same-bar volatility.** Including bar t's return in its own weight scales crash bars down after
   the fact. Planted crashes: Sharpe 2.72 and worst bar -1.20% with the same-bar estimator, 0.93
@@ -94,6 +97,10 @@ so it reads your own panel only.
 - **Realised vol drifts from target.** Past-only EWMA hits 20.31% on a GARCH(1,1) path with t(6)
   shocks and 20.19% through a threefold regime switch; on the free BTC 5m sample 20.86%, NVDA 1h
   22.20%. Report the realised figure, never the target as if it were achieved.
+- **Turnover from target changes alone.** Between rebalances the price moves the exposure off
+  target, and trading it back is turnover. On a simulated 5m path with a 7-day half-life and a 20%
+  target the script counts 30.9x a year; changes of the target alone give 8.6x. A 0.1 band cut it
+  to 1.1x, for 20.44% realised vol instead of 20.01%.
 - **Leverage cap without the liquidation price.** A cap set from volatility alone ignores that one
   bar can move further than the margin at that leverage; the script warns when the worst bar at
   the cap would have lost more than half the equity.
@@ -120,7 +127,7 @@ so it reads your own panel only.
 ## Sources
 
 - López de Prado (2016), Building diversified portfolios that outperform out of sample. https://doi.org/10.3905/jpm.2016.42.4.059 (SSRN 2708678)
-- Maillard, Roncalli and Teïletche (2010), Equally weighted risk contribution portfolios. https://doi.org/10.3905/jpm.2010.36.4.060
+- Maillard, Roncalli and Teïletche (2010), The properties of equally weighted risk contribution portfolios. https://doi.org/10.3905/jpm.2010.36.4.060
 - Ledoit and Wolf (2004), A well-conditioned estimator for large-dimensional covariance matrices. https://doi.org/10.1016/S0047-259X(03)00096-4
 - Moreira and Muir (2017), Volatility-managed portfolios. https://doi.org/10.1111/jofi.12513
 - Harvey et al. (2018), The impact of volatility targeting. https://doi.org/10.3905/jpm.2018.45.1.014
