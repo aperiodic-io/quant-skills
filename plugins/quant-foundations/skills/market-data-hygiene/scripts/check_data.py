@@ -9,8 +9,8 @@
 Kinds: bars (time = bar open), funding (a rate per bar or per update), trades, quotes.
 Exit code 1 when any check fails, so it can gate a pipeline. --json writes the full result.
 
-The file is read as it is (pandas), not through qsio.load_table, because load_table refuses an
-unsorted or duplicated time column, and reporting those is this script's job.
+The file is read as it is (qsio.read_raw), not through qsio.load_table, because load_table refuses
+an unsorted or duplicated time column, and reporting those is this script's job.
 """
 from __future__ import annotations
 
@@ -78,17 +78,23 @@ def parse_time(s: pd.Series):
         if str(tz) != "UTC":
             return s.dt.tz_convert("UTC"), "warn", f"timezone {tz}; converted to UTC"
         return s, "pass", "tz-aware UTC"
-    if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
-        # integers or floats (a CSV epoch column with a NaN reads as float): pd.to_datetime alone would
-        # read them as nanoseconds and put 2025 in 1970
-        mx = s.abs().max()
-        unit = "ns" if mx > 1e17 else "us" if mx > 1e14 else "ms" if mx > 1e11 else "s"
-        return pd.to_datetime(s, unit=unit, utc=True), "warn", f"epoch numbers, read as {unit}; check the unit"
     first = str(s.dropna().iloc[0]) if s.notna().any() else ""
+    if (pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s)) or \
+            re.fullmatch(r"\s*-?\d+(\.\d*)?\s*", first):
+        # epochs (pd.to_datetime alone reads every number as ns: 2025 lands in 1970) or YYYYMMDD
+        # integers; mixed units, zero placeholders and numbers too small to be times are refused
+        try:
+            t = qsio.to_utc(s, str(s.name))
+        except ValueError as exc:
+            return pd.Series(pd.NaT, index=s.index, dtype="datetime64[ns, UTC]"), "fail", str(exc)
+        how = t.attrs.get("parsed_as", "?")
+        what = "calendar integers" if how.startswith("%") else "epoch numbers"
+        return t, "warn", f"{what}, read as {how}; check the unit"
     t = pd.to_datetime(s, utc=True, errors="coerce", format="mixed")
     bad = int(t.isna().sum() - s.isna().sum())
     if bad:
-        return t, "fail", f"{bad} values do not parse as times (e.g. {first!r})"
+        eg = str(s[t.isna() & s.notna()].iloc[0])
+        return t, "fail", f"{bad} values do not parse as times (e.g. {eg!r})"
     if not re.search(r"(Z|[+-]\d\d:?\d\d)$", first):
         return t, "warn", f"strings without a UTC offset (e.g. {first!r}); read as UTC"
     return t, "pass", "UTC strings"
@@ -170,7 +176,8 @@ def check(df: pd.DataFrame, *, kind: str = "auto", interval: str | None = None,
 
     if interval and kind in ("bars", "funding"):
         step = qsio.interval_timedelta(interval)
-        tu = t.drop_duplicates().sort_values()
+        tu = t.dropna().drop_duplicates().sort_values()
+    if interval and kind in ("bars", "funding") and len(tu):  # no parseable time: nothing to grid
         off = int(((tu - tu.dt.floor("D")) % step != pd.Timedelta(0)).sum())
         expected = int((tu.iloc[-1] - tu.iloc[0]) / step) + 1
         if keys and df[keys].drop_duplicates().shape[0] > 1:
@@ -327,13 +334,17 @@ def main(argv=None) -> int:
         if not a.input:
             raise SystemExit("pass --input your_file.parquet (or --source aperiodic --sample ...)")
         path = Path(a.input)
-        if not path.exists():
-            raise SystemExit(f"{path} does not exist")
-        df = pd.read_parquet(path) if path.suffix == ".parquet" else pd.read_csv(path)
+        try:
+            df = qsio.read_raw(path)  # as it is: unsorted or duplicated rows are reported, not refused
+        except (FileNotFoundError, ValueError) as exc:
+            raise SystemExit(f"error: {exc}") from None
         prov, interval = f"your file {path}", a.interval
     ref = None
     if a.reference:
-        ref = pd.read_parquet(a.reference) if a.reference.endswith(".parquet") else pd.read_csv(a.reference)
+        try:
+            ref = qsio.read_raw(a.reference)
+        except (FileNotFoundError, ValueError) as exc:
+            raise SystemExit(f"error: {exc}") from None
     rep = check(df, kind=a.kind, interval=interval, time_col=a.time_col, venue=a.venue,
                 contract_value=a.contract_value, updates_col=a.updates_col, stale_bars=a.stale_bars,
                 reference=ref)

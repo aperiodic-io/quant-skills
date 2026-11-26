@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path
 
 import pandas as pd
 
@@ -36,7 +35,7 @@ def known_at(df: pd.DataFrame, interval: str | None = None, time_col: str | None
         c = time_col or ("time" if "time" in df.columns else "ts")
         if c not in df.columns:
             raise ValueError(f"no time column '{c}' (columns: {list(df.columns)[:12]}); pass time_col")
-        return qsio.to_utc(df[c], name=c) + qsio.interval_timedelta(interval)
+        return qsio.bar_close(qsio.to_utc(df[c], name=c), interval)  # 1mo: the next month's start
     c = time_col or next((x for x in EVENT_TIME if x in df.columns), None)
     if c is None:
         raise ValueError(f"no time column among {EVENT_TIME}; pass time_col")
@@ -88,10 +87,10 @@ def asof_join(left: pd.DataFrame, right: pd.DataFrame, *, left_known: pd.Series,
 
 
 def _read(path: str) -> pd.DataFrame:
-    p = Path(path)
-    if not p.exists():
-        raise SystemExit(f"{p} does not exist")
-    return pd.read_parquet(p) if p.suffix == ".parquet" else pd.read_csv(p)
+    try:
+        return qsio.read_raw(path)  # times are parsed by known_at, per the side's own clock
+    except (FileNotFoundError, ValueError) as exc:
+        raise SystemExit(f"error: {exc}") from None
 
 
 def main(argv=None) -> int:

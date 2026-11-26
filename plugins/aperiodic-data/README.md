@@ -1,7 +1,8 @@
 # aperiodic-data
 
 ```
-/plugin install aperiodic-data --marketplace aperiodic-io/quant-skills
+/plugin marketplace add aperiodic-io/quant-skills
+/plugin install aperiodic-data@quant-skills
 ```
 
 An optional connector to Aperiodic's point-in-time market data for crypto and real-world-asset
@@ -20,7 +21,8 @@ What it adds:
   `X-API-KEY` header. No key is stored in this plugin.
 
 Free with no key or signup: every metrics dataset on the BTC-USDT perp (Binance, 5-minute bars, May
-2025) and on the NVDA-USDT perp (Binance, hourly bars, July 2026). A free account adds Q3 2026 on
+2025) and on the NVDA-USDT perp (Binance, hourly bars, July 2026), and the raw trades of the BTC perp
+on Binance and OKX in June 2025. A free account adds Q3 2026 on
 BTC, ETH, SOL and ten RWA perps at hourly to daily bars. Plans: https://aperiodic.io/pricing.
 
 Nothing is sent anywhere unless you ask the agent to fetch data. No telemetry.

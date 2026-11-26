@@ -74,8 +74,41 @@ def check_kurtosis(skew: float, kurt: float) -> None:
                          "instead, or add 3.")
 
 
+# --------------------------------------------------------------------------- the trial matrix
+def trial_matrix(df: pd.DataFrame, time_col: str = "time") -> tuple[pd.DataFrame, list[str]]:
+    """The numeric T x N trial columns of a loaded file, refusing what is not per-period returns.
+
+    A pandas index saved by to_csv ('Unnamed: 0') is dropped with a note. A column whose lag-1
+    autocorrelation is above 0.9 is a level (equity, price, cumulative return), a row counter or an
+    epoch time, or overlapping multi-period returns: it would be the "best" trial in every split,
+    giving PBO 0 and DSR 1 on pure noise, so it is an error."""
+    notes = []
+    drop = [c for c in df.columns if c == time_col or str(c).startswith("Unnamed: ")]
+    if any(c != time_col for c in drop):
+        notes.append(f"dropped {[c for c in drop if c != time_col]}: a saved row index, not a trial")
+    M = df.drop(columns=drop).select_dtypes("number")
+    n0 = len(M)
+    M = M.dropna()
+    if len(M) < n0:
+        notes.append(f"dropped {n0 - len(M)} rows with a missing return in some trial")
+    if len(M) > 3:
+        X = M.to_numpy(dtype=float)
+        a, b = X[1:] - X[1:].mean(0), X[:-1] - X[:-1].mean(0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            ac1 = (a * b).sum(0) / np.sqrt((a * a).sum(0) * (b * b).sum(0))
+        bad = [(c, float(v)) for c, v in zip(M.columns, ac1) if v > 0.9]
+        if bad:
+            names = ", ".join(f"'{c}' ({v:.2f})" for c, v in bad[:5]) + (", ..." if len(bad) > 5 else "")
+            raise SystemExit(f"{len(bad)} column(s) are not per-period returns: lag-1 autocorrelation {names}. "
+                             "That is a level (equity, price, cumulative return), a row number or epoch time, "
+                             "or overlapping multi-period returns. Pass one column of per-period returns per "
+                             "trial (df.pct_change() of an equity curve) and drop index columns")
+    return M, notes
+
+
 # --------------------------------------------------------------------------- effective N
-def effective_trials(M: np.ndarray, k_max: int = 40, seed: int = 0, min_silhouette: float = 0.25) -> dict:
+def effective_trials(M: np.ndarray, k_max: int = 40, seed: int = 0, min_silhouette: float = 0.25,
+                     pca_above: int = 300, pca_dims: int = 100) -> dict:
     """Cluster the trials on correlation distance sqrt((1 - rho) / 2) with k-means and pick k by
     the mean / std of silhouette scores (Lopez de Prado and Lewis 2019, simplified). When the best
     clustering has a mean silhouette under 0.25 (no real structure; Kaufman and Rousseeuw 1990) the
@@ -93,6 +126,10 @@ def effective_trials(M: np.ndarray, k_max: int = 40, seed: int = 0, min_silhouet
     best = (-np.inf, None, None)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
+        reduced = N > pca_above  # k-means on N points in N dimensions: 1,000 trials took over two
+        if reduced:              # minutes. The top principal components of the distance rows keep
+            from sklearn.decomposition import PCA  # the clusters and take seconds.
+            D = PCA(pca_dims, svd_solver="randomized", random_state=seed).fit_transform(D)
         for k in range(2, min(N - 1, k_max) + 1):
             lab = KMeans(k, n_init=3, random_state=seed).fit(D).labels_
             s = silhouette_samples(D, lab)
@@ -116,7 +153,8 @@ def effective_trials(M: np.ndarray, k_max: int = 40, seed: int = 0, min_silhouet
     return {"effective_n": int(len(srs)), "mean_silhouette": mean_sil,
             "cluster_sr_var": float(np.var(srs, ddof=1)) if len(srs) > 1 else None,
             "cluster_sizes": [int((lab == c).sum()) for c in np.unique(lab)],
-            "method": "k-means on correlation distance, k by silhouette t-stat (ONC, simplified)"}
+            "method": "k-means on correlation distance, k by silhouette t-stat (ONC, simplified)"
+                      + (f"; distances reduced to {pca_dims} principal components" if reduced else "")}
 
 
 # --------------------------------------------------------------------------- evaluation
@@ -176,7 +214,9 @@ def markdown(res: dict, header: str) -> str:
          f"| SR0 (expected best of N with no skill) | {res['sr0_per_period']:.4f} | {a(res['sr0_annual'])} |",
          f"| V[SR] across trials | {res['sr_var_per_period']:.3g} | {a(res['sr_var_annual'], 3)} |",
          "", f"- Trials N = {res['n_trials']}; observations T = {res['n_obs']}; skew {res['skew']:.3f}; "
-             f"raw kurtosis {res['kurtosis_raw']:.3f}",
+             f"raw kurtosis {res['kurtosis_raw']:.3f}"
+             + (f"; annualised with {res['periods_per_year']:,.6g} periods a year" if res["periods_per_year"] else
+                "; no periods per year (pass --interval or --periods-per-year for annual figures)"),
          f"- V[SR]: {res['sr_var_note']}",
          f"- DSR = {res['dsr']:.4f}; undeflated PSR(SR > 0) = {res['psr_vs_0_undeflated']:.4f} "
          "(what a single-test view would say)",
@@ -204,6 +244,11 @@ def _per_year(args, times=None) -> float | None:
         return qsio.periods_per_year(args.interval, args.calendar)
     if times is not None and len(times) > 2:
         sec = float(pd.Series(pd.to_datetime(times, utc=True)).diff().dt.total_seconds().median())
+        if not sec > 0:
+            return None
+        for lo, hi, ppy in ((6, 8, 52.0), (27, 32, 12.0), (88, 93, 4.0)):  # calendar weeks, months,
+            if lo * 86400 <= sec <= hi * 86400:                            # quarters: either calendar
+                return ppy
         return qsio.periods_per_year(sec, args.calendar)
     return None
 
@@ -264,16 +309,18 @@ def main(argv=None) -> dict:
         except (ValueError, FileNotFoundError) as e:
             raise SystemExit(str(e)) from None
         times = df[args.time_col] if args.time_col in df.columns else None
-        M = df.drop(columns=[c for c in df.columns if c == args.time_col]).select_dtypes("number")
+        M, notes = trial_matrix(df, args.time_col)
+        warn += notes
         if M.shape[1] < 2:
             raise SystemExit("the trial matrix needs one numeric column per configuration (T x N)")
-        n0 = len(M)
-        M = M.dropna()
-        if len(M) < n0:
-            warn.append(f"dropped {n0 - len(M)} rows with a missing return in some trial")
+        if len(M) < 3:
+            raise SystemExit(f"only {len(M)} complete rows; the Sharpe ratios need at least 3")
         X = M.to_numpy(dtype=float)
         t = from_trials(X, args.n_trials)
-        ppy = _per_year(args, times)
+        if args.n_trials is not None and args.n_trials < t["n_in_file"]:
+            warn.append(f"--n-trials {args.n_trials} is below the {t['n_in_file']} trials in the file; "
+                        f"N = {t['n_in_file']}")
+        ppy = _per_year(args, times.loc[M.index] if times is not None else None)
         res = evaluate(t["sr"], t["T"], t["n_trials"], t["sr_var"], t["skew"], t["kurt"], ppy,
                        variance_note=f"measured across the {t['n_in_file']} trials in the file")
         res["best_trial"] = str(M.columns[t["best_column"]])

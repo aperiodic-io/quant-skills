@@ -25,8 +25,10 @@ NEXT_RET = re.compile(r"fwd|forward|next|future|shift\(\s*-", re.I)
 # Call arguments, allowing two levels of nested parentheses: merge_asof(a.sort_values("time"), ...)
 # must not stop at the first ")". [^()] crosses newlines, so a call split across lines matches.
 ARGS = r"(?:[^()]|\((?:[^()]|\([^()]*\))*\))*"
-# A series expression: x, df.x, df["x"], df.loc[:, "x"]
-SER = r"(?<![\w.\]])([A-Za-z_][\w\.]*(?:\[[^\]\n]+\])?)"
+# A series expression: x, df.x, df["x"], df.loc[:, "x"], polars pl.col("x")
+EXPR = r"[A-Za-z_][\w\.]*(?:\[[^\]\n]+\]|\(\s*['\"][^'\"\n]+['\"]\s*\))?"
+SER = r"(?<![\w.\]])(" + EXPR + ")"
+_SHIFT_ARG = r"\(\s*(?:(?:periods|n)\s*=\s*)?"          # pandas periods=, polars n=
 FULL_STAT = r"(?:mean|median|std|var|max|min|quantile)\(|iloc\[\s*-1\s*\]|values\[\s*-1\s*\]"
 _FULL_FIX = ("centring or scaling a series by its own whole-sample mean, std, max, quantile or last value "
              "uses the future. Use rolling or expanding statistics.")
@@ -34,7 +36,7 @@ _FULL_FIX = ("centring or scaling a series by its own whole-sample mean, std, ma
 # (rule, severity, regex, fix). Regexes run over the whole file with comments blanked.
 RULES = [
     ("negative-shift", "leak",
-     r"\.(?:shift|diff|pct_change)\(\s*(?:periods\s*=\s*)?-\s*[\w(]"
+     r"\.(?:shift|diff|pct_change)" + _SHIFT_ARG + r"-\s*[\w(]"
      r"|\broll\(\s*[^,()]+(?:\([^()]*\))?\s*,\s*(?:shift\s*=\s*)?-\s*[\w(]",
      "shift(-k), diff(-k), pct_change(-k) and np.roll(x, -k) pull a later row into row t. Only "
      "labels may do this; features use shift(k >= 0)."),
@@ -42,22 +44,25 @@ RULES = [
      "a centred window averages rows after t. Use a trailing window (center=False)."),
     ("centred-filter", "leak",
      r"\bconvolve\(" + ARGS + r"\bmode\s*=\s*['\"]same['\"]"
-     r"|(?<![\w.])(?:\w+\.)*(?:sos)?filtfilt\(|\bsavgol_filter\(|\bgaussian_filter1d\(|\buniform_filter1d\(",
-     "a centred or two-pass filter (convolve mode='same', filtfilt, savgol, gaussian/uniform_filter1d) "
-     "uses rows after t. Use a causal filter: a trailing rolling mean, ewm, or lfilter."),
+     r"|(?<![\w.])(?:\w+\.)*(?:sos)?filtfilt\(|\bsavgol_filter\(|\bgaussian_filter1d\(|\buniform_filter1d\("
+     r"|\b(?:hpfilter|bkfilter|cffilter|lowess)\(",
+     "a centred or two-sided filter (convolve mode='same', filtfilt, savgol, gaussian/uniform_filter1d, "
+     "the Hodrick-Prescott, Baxter-King and Christiano-Fitzgerald filters, lowess) uses rows after t. "
+     "Use a causal filter: a trailing rolling mean, ewm, or lfilter; or refit on data up to t."),
     ("backward-fill", "leak",
-     r"\.(?:bfill|backfill)\(|method\s*=\s*['\"](?:bfill|backfill|nearest)['\"]"
-     r"|limit_direction\s*=\s*['\"](?:backward|both)['\"]",
+     r"\.(?:bfill|backfill|backward_fill)\(|method\s*=\s*['\"](?:bfill|backfill|nearest)['\"]"
+     r"|limit_direction\s*=\s*['\"](?:backward|both)['\"]"
+     r"|fill_null\(" + ARGS + r"strategy\s*=\s*['\"]backward['\"]",
      "backward (or nearest) fill copies a later value into a gap. Use ffill, or leave the gap missing."),
     ("interpolation", "leak", r"\.interpolate\(",
      "interpolation uses the next known value. Forward-fill, or leave the gap missing."),
     ("full-sample-zscore", "leak",
-     r"\(\s*([A-Za-z_][\w\.]*(?:\[[^\]]+\])?)\s*-\s*\1\s*\.mean\(\s*\)\s*\)\s*/\s*\1\s*\.std\(",
+     r"\(\s*(" + EXPR + r")\s*-\s*\1\s*\.mean\(\s*\)\s*\)\s*/\s*\1\s*\.std\(",
      "mean and std over the whole sample include the future. Use rolling or expanding stats, shifted."),
     ("full-sample-zscore", "leak", r"(?<![\w.])(?:stats\.)?zscore\(",
      "scipy zscore uses the whole sample. Use a trailing window."),
     ("full-sample-minmax", "leak",
-     r"\(\s*([A-Za-z_][\w\.]*(?:\[[^\]]+\])?)\s*-\s*\1\s*\.min\(\s*\)\s*\)\s*/\s*\(\s*\1\s*\.max\(",
+     r"\(\s*(" + EXPR + r")\s*-\s*\1\s*\.min\(\s*\)\s*\)\s*/\s*\(\s*\1\s*\.max\(",
      "min and max over the whole sample include the future. Use rolling or expanding min and max."),
     # x - x.mean() alone is common in statistics code (check); dividing by a whole-sample std, max,
     # quantile or last value, or centring on a line that also divides by a std, is a leak.
@@ -81,14 +86,20 @@ RULES = [
     ("scaler-on-all-data", "leak",
      r"\b(?:StandardScaler|MinMaxScaler|RobustScaler|QuantileTransformer|PowerTransformer|PCA)\([^)]*\)\s*\.fit(?:_transform)?\((?![^)]*train)",
      "a scaler or PCA fitted on all rows sees the test period. Fit on the training window only."),
-    ("right-labelled-resample", "check", r"resample\(" + ARGS + r"(?:label|closed)\s*=\s*['\"]right['\"]",
+    ("scaler-on-all-data", "check",
+     r"(?i)\b\w*(?:scaler|pca|transformer|normali[sz]er|encoder)\w*\.fit(?:_transform)?\((?![^)]*train)",
+     "a fitted scaler, PCA or encoder sees every row it is fitted on. Fit it on the training window "
+     "only (fit(X_train), then transform the test window)."),
+    ("right-labelled-resample", "check",
+     r"(?:resample|group_by_dynamic)\(" + ARGS + r"(?:label|closed)\s*=\s*['\"]right['\"]",
      "right labels stamp a bucket at its close. On left-labelled bars every later join is one bar early."),
     ("pandas-right-default", "check", r"resample\(\s*['\"](?:W|W-\w+|ME|M|BME|QE|Q|YE|Y|A)['\"]",
      "pandas labels weekly, monthly and yearly buckets on the right by default. Pass label/closed or shift."),
-    ("forward-asof-join", "leak", r"merge_asof\(" + ARGS + r"direction\s*=\s*['\"](?:forward|nearest)['\"]",
+    ("forward-asof-join", "leak",
+     r"(?:merge_asof|join_asof)\(" + ARGS + r"(?:direction|strategy)\s*=\s*['\"](?:forward|nearest)['\"]",
      "a forward or nearest as-of join attaches a later row. Use direction='backward' on known-at times."),
     ("join-on-bar-open", "check",
-     r"merge(?:_asof)?\((?!" + ARGS + r"known_at)" + ARGS +
+     r"(?:merge(?:_asof)?|\.join(?:_asof)?)\((?!" + ARGS + r"known_at)" + ARGS +
      r"\b(?:left_on|right_on|on)\s*=\s*\[?(?:\s*['\"][^'\"]*['\"]\s*,)*\s*"
      r"['\"](?:time|ts|timestamp|open_time|date|datetime)['\"]",
      "joining on bar open times: a bar is known only at time + interval. Join on known_at."),
@@ -98,7 +109,8 @@ RULES = [
      "shuffled k-fold leaks overlapping labels. Use purged, embargoed time-series folds."),
 ]
 # a .rank() on a rolling/expanding window, a groupby or across columns is not a full-column rank
-_RANK_OK = re.compile(r"(?:rolling|expanding|ewm|groupby)\(|axis\s*=\s*(?:1|['\"]columns['\"])")
+_ROW_WISE = re.compile(r"axis\s*=\s*(?:1|['\"]columns['\"])")
+_RANK_OK = re.compile(r"(?:rolling|expanding|ewm|groupby)\(|\.over\(|axis\s*=\s*(?:1|['\"]columns['\"])")
 
 
 def blank_comments(code: str) -> str:
@@ -106,19 +118,48 @@ def blank_comments(code: str) -> str:
     return re.sub(r"#[^\n]*", lambda m: " " * len(m.group(0)), code)
 
 
+RET_OPERAND = re.compile(r"ret|pct_change\(|\.diff\(", re.I)
+OPERAND = r"[\w\.\[\]'\"]+(?:\([^()]*\))?(?:\.\w+(?:\([^()]*\))?)*"
+_POS_SHIFT = re.compile(r"\.shift\(\s*(?:(?:periods|n)\s*=\s*)?(?:[1-9]\d*|[A-Za-z_]\w*)?\s*[,)]")
+_NEG_SHIFT = re.compile(r"\.shift" + _SHIFT_ARG + r"-")
+
+
+def _key(operand: str) -> str:
+    """The name an operand refers to: df["position"] -> position, pl.col("ret") -> ret, pos -> pos."""
+    q = re.search(r"[\[(]\s*['\"]([^'\"]+)['\"]", operand)
+    return q.group(1) if q else re.split(r"[\[(]", operand)[0].split(".")[-1]
+
+
 def same_bar_findings(code: str) -> list[tuple[int, str]]:
-    """position * return on the same row, with no shift and no forward return on the line."""
-    out = []
+    """A position times a return on one row: no shift on the line, no forward return, and the
+    position was not assigned from a .shift(k > 0) on an earlier line. A position lagged on its own
+    line (position = signal.shift(1)) and multiplied by the return later is correct, not a leak."""
+    out, shifted, future = [], set(), set()
     for i, line in enumerate(code.splitlines(), 1):
-        if "*" not in line or not re.search(r"ret", line, re.I) or not re.search(POSITION, line, re.I):
-            continue
-        if "shift(" in line or NEXT_RET.search(line):
-            continue
-        for a, b in re.findall(r"([\w\.\[\]'\"]+)\s*\*\s*([\w\.\[\]'\"]+)", line):
-            if (re.search(POSITION, a, re.I) and re.search("ret", b, re.I)) or \
-                    (re.search("ret", a, re.I) and re.search(POSITION, b, re.I)):
-                out.append((i, line.strip()))
+        if ("*" in line or ".mul(" in line) and re.search(POSITION, line, re.I) \
+                and RET_OPERAND.search(line) and "shift(" not in line and not NEXT_RET.search(line):
+            pairs = re.findall(r"(" + OPERAND + r")\s*\*\s*(" + OPERAND + r")", line)
+            pairs += re.findall(r"(" + OPERAND + r")\.mul\(\s*(" + OPERAND + r")\s*[,)]", line)
+            for a, b in pairs:
+                for pos, ret in ((a, b), (b, a)):
+                    if re.search(POSITION, _key(pos), re.I) and RET_OPERAND.search(ret) \
+                            and _key(pos) not in shifted and _key(ret) not in future:
+                        out.append((i, line.strip()))
+                        break
+                else:
+                    continue
                 break
+        # what this line assigns, for later lines: x = ....shift(1) is a lagged position
+        name = assigned_name(line)
+        names = ([name] if name else []) + re.findall(r"\.alias\(\s*['\"]([^'\"]+)['\"]", line)
+        rhs = line.split("=", 1)[1] if name else line
+        for nm in names:
+            shifted.discard(nm)
+            future.discard(nm)
+            if _NEG_SHIFT.search(rhs):
+                future.add(nm)
+            elif _POS_SHIFT.search(rhs):
+                shifted.add(nm)
     return out
 
 
@@ -147,9 +188,11 @@ def scan_code(code: str, file: str) -> list[dict]:
             elif rule == "full-sample-rank" and _RANK_OK.search(text):
                 continue
             elif rule == "full-sample-stat":
+                if _ROW_WISE.search(text):
+                    continue  # a statistic across columns at one time is a cross-section
                 if re.search(r"\bstd\(", text):
                     s = "leak"  # a z-score written another way
-                if "groupby(" in text:
+                if "groupby(" in text or ".over(" in text:
                     s = "check"  # per asset it leaks; per timestamp (a cross-section) it does not
             found.append({"file": file, "line": ln, "rule": rule, "severity": s, "code": text, "fix": fix_})
     for ln, text in same_bar_findings(code):

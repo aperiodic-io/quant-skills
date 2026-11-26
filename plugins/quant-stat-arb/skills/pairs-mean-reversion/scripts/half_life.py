@@ -23,6 +23,7 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy.signal import lfilter
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qsio  # noqa: E402
@@ -31,10 +32,11 @@ import qsio  # noqa: E402
 def ar1(z: np.ndarray) -> dict:
     """OLS of z_t on (1, z_{t-1}). Returns phi, intercept, residual sd, n (regression length)."""
     y, x = z[1:], z[:-1]
-    X = np.column_stack([np.ones_like(x), x])
-    coef, *_ = np.linalg.lstsq(X, y, rcond=None)
-    resid = y - X @ coef
-    return {"c": float(coef[0]), "phi": float(coef[1]), "sd": float(resid.std(ddof=2)), "n": int(len(y))}
+    xc, yc = x - x.mean(), y - y.mean()
+    phi = float(xc @ yc / (xc @ xc))
+    resid = yc - phi * xc
+    return {"c": float(y.mean() - phi * x.mean()), "phi": phi,
+            "sd": float(np.sqrt(resid @ resid / (len(y) - 2))), "n": int(len(y))}
 
 
 def half_life(phi: float) -> float:
@@ -59,8 +61,8 @@ def bootstrap_interval(phi_c: float, sd: float, n: int, reps: int = 1000, seed: 
         e = rng.normal(0, sd, n + 1)
         z = np.empty(n + 1)
         z[0] = e[0] / math.sqrt(max(1 - phi_sim ** 2, 1e-8))
-        for t in range(1, n + 1):
-            z[t] = phi_sim * z[t - 1] + e[t]
+        # z_t = phi z_{t-1} + e_t, as a C loop: a Python loop took minutes on a year of 1m bars
+        z[1:] = lfilter([1.0], [1.0, -phi_sim], e[1:], zi=[phi_sim * z[0]])[0]
         hls[i] = half_life(kendall(ar1(z)["phi"], n))
     # Replications with no mean reversion have an infinite half-life; percentiles must keep them
     # (interpolating between two infinities gives NaN), so stand them in with a huge finite value.
@@ -105,7 +107,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.formation_end:
         if tc not in df.columns:
             raise SystemExit(f"--formation-end needs the time column '{tc}' (or pass --time-col)")
-        df = df[df[tc] < pd.Timestamp(args.formation_end, tz="UTC")]
+        try:
+            end = pd.Timestamp(args.formation_end)
+        except ValueError:
+            raise SystemExit(f"--formation-end {args.formation_end!r} is not a time; use e.g. 2026-09-01") from None
+        df = df[df[tc] < (end.tz_localize("UTC") if end.tzinfo is None else end.tz_convert("UTC"))]
     if len(df) < 20:
         raise SystemExit(f"{len(df)} bars (after --formation-end): too few for an AR(1) half-life; "
                          "add history")
@@ -158,6 +164,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"- 90% parametric-bootstrap interval: {fmt_time(lo, bar)} to {fmt_time(hi, bar)}.")
     if not 0 < phi_c < 1:
         print("- No mean reversion after correction: do not report a half-life.")
+    elif hl_c < 1:
+        print("- Under one bar: the spread reverts within a bar, so these bars cannot measure the "
+              "half-life; the time above extrapolates the AR(1) inside the bar. Use finer bars.")
     if n < 20 * max(hl_c, 1) and math.isfinite(hl_c):
         print(f"- The sample spans about {n / max(hl_c, 1e-9):.0f} half-lives; under 20 the estimate is noisy.")
     print("- Valid only if the spread is cointegrated (coint_test.py) and the fit used no bars you "

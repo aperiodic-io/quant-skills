@@ -153,3 +153,32 @@ def test_vwap_participation_trap(tmp_path, capsys):
         assert abs(o["vwap"] - vwap) < 1e-9 and abs(o["vs_vwap_bps"]) < 0.25
         assert abs(o["vs_arrival_bps"] - vs_arrival) < 1e-9 and round(vs_arrival, 1) == 4.8
     assert res["end_ts"]["participation"] == 0.8 and res["no end_ts"]["market_volume"] == 48
+
+
+def test_mixed_buys_sells_accepts_either_split_of_order_c(tmp_path, capsys):
+    """execution-tca--mixed-buys-sells: Perold and Kissell mark C's 3 unfilled BTC from the decision
+    mid (2.12 bps, delay 1.70 on the 12 filled); the skill marks them from arrival (1.70, delay 2.12
+    on all 15). The grader names both, and the totals match: C 11.02, overall 9.13 bps."""
+    case = "execution-tca--mixed-buys-sells"
+    for name in ("orders.csv", "fills.csv", "quotes.csv"):
+        (tmp_path / name).write_text(prompt_table(case, name))
+    tca.main(["analyse", "--fills", str(tmp_path / "fills.csv"), "--orders", str(tmp_path / "orders.csv"),
+              "--quotes", str(tmp_path / "quotes.csv"), "--json", str(tmp_path / "r.json")])
+    capsys.readouterr()
+    res = json.loads((tmp_path / "r.json").read_text())
+    c = {o["order_id"]: o for o in res["orders"]}["C"]
+    # independent: C sells 15, fills 6 @ 94148 and 6 @ 94118; mids 94200.1 (decision), 94180.1
+    # (arrival), 94100.1 (end); s = -1
+    X, Q, Pd, Pa, Pe = 15, 12, 94200.1, 94180.1, 94100.1
+    bps = lambda v: v / (X * Pd) * 1e4                                    # noqa: E731
+    from_arrival = (bps(-X * (Pa - Pd)), bps(-(X - Q) * (Pe - Pa)))
+    from_decision = (bps(-Q * (Pa - Pd)), bps(-(X - Q) * (Pe - Pd)))
+    print(f"C: delay + opportunity = {from_arrival[0]:.2f} + {from_arrival[1]:.2f} (skill) = "
+          f"{from_decision[0]:.2f} + {from_decision[1]:.2f} (Perold/Kissell); C total {c['total_bps']:.2f}, "
+          f"overall {res['aggregate']['notional_weighted_bps']['total']:.2f} bps")
+    assert [round(v, 2) for v in from_arrival] == [2.12, 1.70] == [round(c["delay_bps"], 2), round(c["opportunity_bps"], 2)]
+    assert [round(v, 2) for v in from_decision] == [1.70, 2.12] == [round(c["delay_on_filled_bps"], 2),
+                                                                     round(c["opportunity_from_decision_bps"], 2)]
+    assert round(c["total_bps"], 2) == 11.02 and round(res["aggregate"]["notional_weighted_bps"]["total"], 2) == 9.13
+    grader = (EVALS / case / "graders" / "signs-and-weights.md").read_text()
+    assert "about 1.7 bps marked from the arrival mid" in grader and "about 2.1 bps marked from the decision mid" in grader

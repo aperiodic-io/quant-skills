@@ -96,7 +96,9 @@ def map_bars(df: pd.DataFrame, *, venue: str, symbol: str, interval: str,
     out = to_float64(df.copy())
     out["time"] = _utc(out["time"])
     out = out.rename(columns={"volume_notional": "notional"})
-    out["known_at"] = out["time"] + pd.Timedelta(seconds=INTERVAL_SECONDS[interval])
+    # a month is not a fixed step: a 1mo bar is known at the next month's first instant
+    out["known_at"] = (out["time"] + pd.DateOffset(months=1) if interval == "1mo"
+                       else out["time"] + pd.Timedelta(seconds=INTERVAL_SECONDS[interval]))
     out["venue"], out["symbol"], out["interval"], out["clock"] = venue, symbol, interval, clock
     return out
 

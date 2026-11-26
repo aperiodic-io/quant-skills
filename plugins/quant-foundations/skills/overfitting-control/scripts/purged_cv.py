@@ -10,7 +10,8 @@
 In your own code (scikit-learn splitter API):
 
     from purged_cv import PurgedKFold
-    cv = PurgedKFold(n_splits=5, t1=t1, embargo=20)  # t1[i]: where sample i's label ends (row or time)
+    cv = PurgedKFold(n_splits=5, t1=t1, embargo=20)  # t1[i]: the row where sample i's label ends,
+                                                     # or end times with t0= (or indexed by start time)
     cross_val_score(model, X, y, cv=cv)              # never KFold(shuffle=True) on overlapping labels
 
 Rows must be in time order. Sample i's label spans [t0[i], t1[i]] (t0 defaults to the row itself;
@@ -50,8 +51,13 @@ class PurgedKFold:
         if t1 is None:
             raise ValueError("t1 (where each label ends) is required: overlapping labels are the point")
         self.n_splits, self.embargo = n_splits, int(embargo)
+        if t0 is None and isinstance(t1, pd.Series) and isinstance(t1.index, pd.DatetimeIndex):
+            t0 = t1.index  # the AFML convention: t1 is a Series of label ends indexed by label start
         self.t1 = _times(t1)
         self.t0 = np.arange(len(self.t1)) if t0 is None else _times(t0)
+        if self.t1.dtype.kind != self.t0.dtype.kind and "M" in (self.t1.dtype.kind, self.t0.dtype.kind):
+            raise ValueError("t1 holds times but t0 is row numbers (or the other way round): pass t0, "
+                             "the label start times, or t1 as a Series indexed by them")
         for name, v in (("t1", self.t1), ("t0", self.t0)):
             missing = int(pd.isna(v).sum())
             if missing:  # NaN / NaT compares False, so such a label would never be purged
@@ -99,7 +105,10 @@ def label_span_rows(t0, t1) -> int:
 
 def cpcv(n_samples: int, n_folds: int, n_test_folds: int, purge_rows: int, embargo_rows: int):
     """skfolio's CombinatorialPurgedCV (Lopez de Prado 2018, ch. 12); returns the splitter."""
-    from skfolio.model_selection import CombinatorialPurgedCV
+    try:
+        from skfolio.model_selection import CombinatorialPurgedCV
+    except ImportError:
+        raise SystemExit("--cpcv needs skfolio: pip install skfolio") from None
     return CombinatorialPurgedCV(n_folds=n_folds, n_test_folds=n_test_folds,
                                  purged_size=purge_rows, embargo_size=embargo_rows)
 
@@ -232,7 +241,15 @@ def main(argv=None) -> dict:
             if t1.isna().any():
                 raise SystemExit(f"{int(t1.isna().sum())} rows have no '{args.t1_col}' (label end unknown): "
                                  "drop them; an unknown label end cannot be purged")
-            if t1.dtype.kind in "iu":  # label end as a row number
+            if t1.dtype.kind in "iu" and t1.max() >= 1e9:  # epoch seconds or ms, not row numbers
+                if not has_time:
+                    raise SystemExit(f"'{args.t1_col}' holds epoch times (up to {t1.max()}), not row numbers "
+                                     f"(the file has {n} rows): add the label start as a '{args.time_col}' column")
+                try:
+                    t0, t1 = _times(df[args.time_col]), _times(qsio.to_utc(t1, args.t1_col))
+                except ValueError as e:
+                    raise SystemExit(str(e)) from None
+            elif t1.dtype.kind in "iu":  # label end as a row number
                 t0, t1 = np.arange(n), t1.to_numpy(dtype="int64")
             elif not has_time:
                 raise SystemExit(f"'{args.t1_col}' is not a row number, so it needs the label start too: "

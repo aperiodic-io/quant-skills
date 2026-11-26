@@ -10,11 +10,15 @@
 [![Agent Skills](https://img.shields.io/badge/Agent%20Skills-12-e8571d.svg)](https://agentskills.io)
 [![Claude Code](https://img.shields.io/badge/Claude%20Code-plugin%20marketplace-141414.svg)](#install)
 
-**Quant research skills for coding agents.** Skills that Claude Code, Codex, Cursor, Gemini CLI
-and other agents load on their own when you ask them to check a backtest, compute a Sharpe ratio,
-validate a model, work with perp funding, test a pair or measure order flow. Each one targets a
-mistake that costs quants money, ships a test that reproduces a known answer, and is measured
-with and without the skill. They work on your own data.
+**Quant research skills for coding agents.** Ask a coding agent for the Sharpe ratio of 5-minute
+crypto returns and it may annualise with 252 trading days. Ask it to backtest a signal and it may
+fill each trade on the bar that produced the signal. Ask whether order flow predicts returns and it
+may report a same-bar fit as a forecast. These 12 skills stop mistakes like these.
+
+Claude Code, Codex, Cursor, Gemini CLI and other agents load them on their own when you ask them to
+check a backtest, compute a Sharpe ratio, validate a model, work with perp funding, test a pair or
+measure order flow. Each one targets a mistake that costs quants money, ships scripts that give the
+exact number, and has a test that reproduces a known answer. They run offline, on your own data.
 
 The skills carry three kinds of things an agent cannot reliably bring on its own: the rules of each
 venue as they are today (funding intervals that change, which price funding is paid on), what a
@@ -31,10 +35,24 @@ Real output; long rows are cut at the window's edge.</sub>
 
 ## Install
 
+In Claude Code, add the marketplace and install Foundations, then any [domain plugin](#the-skills)
+you need (each one brings Foundations with it):
+
+```text
+/plugin marketplace add aperiodic-io/quant-skills
+/plugin install quant-foundations@quant-skills
 ```
-Claude Code   /plugin marketplace add aperiodic-io/quant-skills
-              /plugin install quant-foundations@quant-skills
-Any agent     npx skills add aperiodic-io/quant-skills
+
+In any other agent that reads Agent Skills (Codex, Cursor, Gemini CLI and others):
+
+```bash
+npx skills add aperiodic-io/quant-skills
+```
+
+The scripts need Python 3.11+ and the usual scientific stack (numpy, pandas, scipy, statsmodels):
+
+```bash
+pip install -r https://raw.githubusercontent.com/aperiodic-io/quant-skills/main/requirements.txt
 ```
 
 Then ask in plain words: "Is this backtest real?", "What's the Sharpe of these 5-minute returns?",
@@ -42,6 +60,23 @@ Then ask in plain words: "Is this backtest real?", "What's the Sharpe of these 5
 
 Optional: `/plugin install aperiodic-data@quant-skills` also connects Aperiodic's MCP server, so the
 agent can fetch the free sample itself (no key), or more with your own Aperiodic account.
+
+### Try one without an agent
+
+Every skill's scripts run on their own. This is the run in the GIF above: it fetches the free BTC
+sample (no key, no signup) and audits a naive backtest of it.
+
+```bash
+git clone https://github.com/aperiodic-io/quant-skills && cd quant-skills
+```
+
+```bash
+pip install -r requirements.txt
+```
+
+```bash
+python3 plugins/quant-foundations/skills/backtest-audit/scripts/audit_backtest.py --demo
+```
 
 ## Three mistakes they catch
 
@@ -59,7 +94,8 @@ trades on information it did not have yet.**
 The strategy goes long for one bar after a bar with net taker buying. The backtest books each
 trade at the return of the bar its signal came from, and shows +1,441% in May 2025. The audit
 fills the same trades at the next bar's open and books the funding they paid: they lose 6%, and
-88% once a 5 bp fee and the spread are added.
+88% once a 5 bp fee and the spread are added. The whole edge was the timing; with it gone, nothing
+is left to pay for 4,098 fills.
 
 **[`order-flow-imbalance`](plugins/quant-microstructure/skills/order-flow-imbalance/SKILL.md):
 a same-bar fit read as a forecast.**
@@ -84,45 +120,6 @@ trading days on a market that never closes.**
 The same month of five-minute BTC returns has a Sharpe of 0.17 with 252 periods a year and 3.48
 with the 105,120 five-minute bars of a 365-day year. The 95% interval of the right one runs from
 -3.24 to 10.21: one month cannot tell it from zero.
-
-## By use case
-
-<!-- use-cases:start -->
-Skills grouped by the job you are doing. A skill can serve more than one.
-
-**Improve your backtest.** Trust a backtest only after its fills, costs, funding, look-ahead and selection are checked. Aperiodic's data and notebooks for it: [aperiodic.io/use-cases/improve-your-backtest](https://aperiodic.io/use-cases/improve-your-backtest?utm_source=github&utm_medium=readme&utm_campaign=quant-skills).
-
-- [`backtest-audit`](plugins/quant-foundations/skills/backtest-audit/SKILL.md): "Audit this backtest before I trust it: fill timing, fees, funding and liquidations."
-- [`lookahead-audit`](plugins/quant-foundations/skills/lookahead-audit/SKILL.md): "Check these features for look-ahead before I backtest them."
-- [`overfitting-control`](plugins/quant-foundations/skills/overfitting-control/SKILL.md): "I tried 200 parameter sets. Is the best one's Sharpe real?"
-- [`performance-metrics`](plugins/quant-foundations/skills/performance-metrics/SKILL.md): "Give me the Sharpe, the drawdown and a tearsheet for these 5-minute returns."
-- [`funding-carry`](plugins/quant-crypto-perps/skills/funding-carry/SKILL.md): "What did my BTC perp short earn in funding last month, annualized?"
-
-**Find and test signals.** Test whether a signal predicts, for how long, and whether the best of many tries is real. Aperiodic's data and notebooks for it: [aperiodic.io/use-cases/find-new-alpha](https://aperiodic.io/use-cases/find-new-alpha?utm_source=github&utm_medium=readme&utm_campaign=quant-skills).
-
-- [`order-flow-imbalance`](plugins/quant-microstructure/skills/order-flow-imbalance/SKILL.md): "Compute order-flow imbalance from these trades and test whether it predicts the next bar."
-- [`pairs-mean-reversion`](plugins/quant-stat-arb/skills/pairs-mean-reversion/SKILL.md): "Are these two perps cointegrated, and what is the spread's half-life?"
-- [`signal-evaluation`](plugins/quant-foundations/skills/signal-evaluation/SKILL.md): "Does this order-flow signal predict returns, and for how many bars?"
-- [`lookahead-audit`](plugins/quant-foundations/skills/lookahead-audit/SKILL.md): "Check these features for look-ahead before I backtest them."
-- [`overfitting-control`](plugins/quant-foundations/skills/overfitting-control/SKILL.md): "I tried 200 parameter sets. Is the best one's Sharpe real?"
-
-**Execute smarter.** Measure what execution cost, against the right benchmark, with the signs right. Aperiodic's data and notebooks for it: [aperiodic.io/use-cases/execute-smarter](https://aperiodic.io/use-cases/execute-smarter?utm_source=github&utm_medium=readme&utm_campaign=quant-skills).
-
-- [`execution-tca`](plugins/quant-execution/skills/execution-tca/SKILL.md): "What did these fills cost against the arrival price, in basis points?"
-
-**Get perp funding right.** Settled funding, intervals that change, the sign for each side, and carry net of costs.
-
-- [`funding-carry`](plugins/quant-crypto-perps/skills/funding-carry/SKILL.md): "What did my BTC perp short earn in funding last month, annualized?"
-
-**Size and allocate.** Volatility targets and risk budgets estimated without look-ahead.
-
-- [`portfolio-allocation`](plugins/quant-portfolio-risk/skills/portfolio-allocation/SKILL.md): "Size these three strategies to a 15% volatility target, without look-ahead."
-
-**Load and clean the data.** Get data in, check it, and know what each column means before any analysis.
-
-- [`aperiodic-data`](plugins/aperiodic-data/skills/aperiodic-data/SKILL.md): "Load Aperiodic's free BTC sample and tell me what each column means."
-- [`market-data-hygiene`](plugins/quant-foundations/skills/market-data-hygiene/SKILL.md): "Check this Parquet file before I use it: gaps, duplicates, units and timestamps."
-<!-- use-cases:end -->
 
 ## The skills
 
@@ -184,7 +181,7 @@ Each one installs Foundations with it.
 
 | Skill | What it catches |
 |---|---|
-| [`portfolio-allocation`](plugins/quant-portfolio-risk/skills/portfolio-allocation/SKILL.md) | Look-ahead in volatility targeting, a library default called "HRP" |
+| [`portfolio-allocation`](plugins/quant-portfolio-risk/skills/portfolio-allocation/SKILL.md) | Look-ahead in volatility targeting, turnover that ignores price drift, a library default called "HRP" |
 
 Next in the domain plugins: market making (Avellaneda and Stoikov's 2008 tables already reproduce),
 fill markouts, and a cross-sectional factor test.
@@ -196,6 +193,45 @@ fill markouts, and a cross-sectional factor test.
 | Skill | What it does |
 |---|---|
 | [`aperiodic-data`](plugins/aperiodic-data/skills/aperiodic-data/SKILL.md) | Loads Aperiodic's point-in-time perp data and states what it means: left-labeled bars, estimate versus settled funding, contracts versus base units |
+
+## By use case
+
+<!-- use-cases:start -->
+Skills grouped by the job you are doing. A skill can serve more than one.
+
+**Improve your backtest.** Trust a backtest only after its fills, costs, funding, look-ahead and selection are checked. Aperiodic's data and notebooks for it: [aperiodic.io/use-cases/improve-your-backtest](https://aperiodic.io/use-cases/improve-your-backtest?utm_source=github&utm_medium=readme&utm_campaign=quant-skills).
+
+- [`backtest-audit`](plugins/quant-foundations/skills/backtest-audit/SKILL.md): "Audit this backtest before I trust it: fill timing, fees, funding and liquidations."
+- [`lookahead-audit`](plugins/quant-foundations/skills/lookahead-audit/SKILL.md): "Check these features for look-ahead before I backtest them."
+- [`overfitting-control`](plugins/quant-foundations/skills/overfitting-control/SKILL.md): "I tried 200 parameter sets. Is the best one's Sharpe real?"
+- [`performance-metrics`](plugins/quant-foundations/skills/performance-metrics/SKILL.md): "Give me the Sharpe, the drawdown and a tearsheet for these 5-minute returns."
+- [`funding-carry`](plugins/quant-crypto-perps/skills/funding-carry/SKILL.md): "What did my BTC perp short earn in funding last month, annualized?"
+
+**Find and test signals.** Test whether a signal predicts, for how long, and whether the best of many tries is real. Aperiodic's data and notebooks for it: [aperiodic.io/use-cases/find-new-alpha](https://aperiodic.io/use-cases/find-new-alpha?utm_source=github&utm_medium=readme&utm_campaign=quant-skills).
+
+- [`order-flow-imbalance`](plugins/quant-microstructure/skills/order-flow-imbalance/SKILL.md): "Compute order-flow imbalance from these trades and test whether it predicts the next bar."
+- [`pairs-mean-reversion`](plugins/quant-stat-arb/skills/pairs-mean-reversion/SKILL.md): "Are these two perps cointegrated, and what is the spread's half-life?"
+- [`signal-evaluation`](plugins/quant-foundations/skills/signal-evaluation/SKILL.md): "Does this order-flow signal predict returns, and for how many bars?"
+- [`lookahead-audit`](plugins/quant-foundations/skills/lookahead-audit/SKILL.md): "Check these features for look-ahead before I backtest them."
+- [`overfitting-control`](plugins/quant-foundations/skills/overfitting-control/SKILL.md): "I tried 200 parameter sets. Is the best one's Sharpe real?"
+
+**Execute smarter.** Measure what execution cost, against the right benchmark, with the signs right. Aperiodic's data and notebooks for it: [aperiodic.io/use-cases/execute-smarter](https://aperiodic.io/use-cases/execute-smarter?utm_source=github&utm_medium=readme&utm_campaign=quant-skills).
+
+- [`execution-tca`](plugins/quant-execution/skills/execution-tca/SKILL.md): "What did these fills cost against the arrival price, in basis points?"
+
+**Get perp funding right.** Settled funding, intervals that change, the sign for each side, and carry net of costs.
+
+- [`funding-carry`](plugins/quant-crypto-perps/skills/funding-carry/SKILL.md): "What did my BTC perp short earn in funding last month, annualized?"
+
+**Size and allocate.** Volatility targets and risk budgets estimated without look-ahead.
+
+- [`portfolio-allocation`](plugins/quant-portfolio-risk/skills/portfolio-allocation/SKILL.md): "Size these three strategies to a 15% volatility target, without look-ahead."
+
+**Load and clean the data.** Get data in, check it, and know what each column means before any analysis.
+
+- [`aperiodic-data`](plugins/aperiodic-data/skills/aperiodic-data/SKILL.md): "Load Aperiodic's free BTC sample and tell me what each column means."
+- [`market-data-hygiene`](plugins/quant-foundations/skills/market-data-hygiene/SKILL.md): "Check this Parquet file before I use it: gaps, duplicates, units and timestamps."
+<!-- use-cases:end -->
 
 ## Use your own data, or try a free sample
 
@@ -218,27 +254,44 @@ where.
 
 ## How we know they work
 
-A skill gets in only when all of these hold:
+Three checks stand behind every skill. The first two run on every pull request; the third runs at
+each release and fills the table below.
 
-1. **An agent gets it wrong without the skill.** Each skill has a trap case: a plain request on which
-   an agent without the skill makes the mistake the skill exists to prevent.
+1. **A trap an agent falls into without it.** Each skill has at least one trap case: a plain
+   request built so that an agent without the skill makes the mistake the skill exists to prevent,
+   usually on something a model cannot know (a venue's current rule, what a dataset's column means,
+   a number only careful computation gives).
 2. **The math reproduces a known answer.** A published worked example, an identity, or an effect
    planted in synthetic data. For example: the deflated Sharpe ratio of Bailey and López de Prado's
-   own example comes out at 0.9004, as in the paper, and López de Prado's HRP is reproduced to 1e-16.
-   The tests run on every pull request.
+   own example comes out at 0.9004, as in the paper, and López de Prado's HRP matches the paper's own
+   code exactly and its Exhibit 7 to the exhibit's rounding.
+   Every number quoted in a SKILL.md is printed by a test.
 3. **It is measured with and without.** `claude plugin eval` runs every case three times with the
-   plugin and three times without. A skill ships when it scores at least 0.8 with it, improves the
-   mean by at least 0.25, makes no case worse, and the agent actually called it ("fired").
+   plugin and three times without. A skill meets the bar when it scores at least 0.8 with it,
+   improves the mean by at least 0.25, makes no case worse, and the agent actually called it
+   ("fired").
 
-The table below is written by the `evals` workflow from its last run, for every skill and model,
+The table is written by the `evals` workflow from its last run, for every skill and model,
 including any delta of zero.
 
 <!-- eval-table:start -->
-_No results yet: run the `evals` workflow (Actions > evals > Run workflow)._
+_No published run yet. The cases are in each plugin's `evals/` folder. To fill this table, run the `evals` workflow; to run one plugin's cases yourself, `claude plugin eval` (see CONTRIBUTING.md)._
 <!-- eval-table:end -->
 
 A skill whose improvement falls to zero on a new model gets rewritten or removed. How to write and
 prove a new one: [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Questions
+
+**Why skills, not a Python library?** The scripts are the library. What a library cannot do is make
+an agent call it, or stop it calling it with 252 periods a year. A skill loads when the task
+matches and tells the agent what to check, which script gives the number, and how to report it.
+
+**Do I need Aperiodic's data?** No. Every script reads your own Parquet or CSV. The free sample is
+there to try a skill before you point it at your files.
+
+**Which agents?** Any agent that reads the Agent Skills format (a folder with a `SKILL.md`). The
+evals run in Claude Code.
 
 ## What these skills do not do
 
@@ -250,8 +303,9 @@ investment advice.
 
 Every skill cites the papers it implements, among them Bailey and López de Prado (2012, 2014), Bailey,
 Borwein, López de Prado and Zhu (2015), López de Prado (2016, 2018), Lo (2002), Cont, Kukanov and
-Stoikov (2014), Engle and Granger (1987), MacKinnon (2010), Perold (1988), Lee and Ready (1991) and
-Newey and West (1987). Any mistake in turning them into steps is ours: please open an issue.
+Stoikov (2014), Engle and Granger (1987), MacKinnon (1994, 2010), Phillips and Ouliaris (1990),
+Perold (1988), Lee and Ready (1991), Newey and West (1987) and Hansen and Hodrick (1980). Any
+mistake in turning them into steps is ours: please open an issue.
 
 ## Contributing
 

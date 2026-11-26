@@ -1,7 +1,9 @@
 # Aggressor-side conventions by venue
 
 Read this before signing any trade. The column name rarely tells you whose side it is. `ofi.py`
-takes the convention as `--side-convention`; this table says which one a feed needs.
+takes the convention as `--side-convention`; this table says which one a feed needs. Each row was
+checked against the venue's API documentation (Binance, OKX, Bybit, Hyperliquid, Coinbase
+Exchange) or, for Aperiodic, against Binance's own kline totals.
 
 | Source | Field | Meaning | `--side-convention` |
 |---|---|---|---|
@@ -11,7 +13,7 @@ takes the convention as `--side-convention`; this table says which one a feed ne
 | Aperiodic `flow` metrics | `taker_buy_volume`, `taker_sell_volume` | taker volumes per bar, in **quote notional** (USDT) | (bars mode) |
 | OKX public trades | `side` | the taker's side (`buy` / `sell`); `sz` is in contracts for swaps | `okx` + `--contract-value` |
 | Bybit v5 public trades | `S` | the taker's side (`Buy` / `Sell`) | `taker` |
-| Hyperliquid trades | `side` | `B` (bid) or `A` (ask). Read here as the taker's side, as Aperiodic and other normalisers do; Hyperliquid's docs do not spell out "taker", so confirm with the sign check | `hyperliquid` |
+| Hyperliquid trades | `side` | `B` (bid, buy) or `A` (ask, sell): the aggressor's side ("Side is aggressing side for trades", API notation page) | `hyperliquid` |
 | Coinbase Exchange `match` messages | `side` | the **maker** order's side: `sell` means a resting sell was lifted, an uptick | `maker` |
 | No side at all | | infer it: tick rule, or Lee-Ready with quotes | `tick`, `lee-ready` |
 
@@ -34,8 +36,8 @@ takes the convention as `--side-convention`; this table says which one a feed ne
   aggregated prints.
 - **Lee-Ready (1991)**: above the prevailing mid a buy, below a sell, at the mid the tick rule.
   The prevailing quote is the last one strictly before the trade. The 5-second quote lag of the
-  original paper corrected 1990 NYSE reporting delays; do not apply it to exchange-timestamped
-  crypto data.
+  original paper corrected NYSE quotes that were recorded ahead of the trades that triggered them;
+  do not apply it to exchange-timestamped crypto data.
 - **Bulk volume classification** (Easley, López de Prado and O'Hara 2012): the buy share of a
   bar's volume is Phi(dP / sigma). `ofi.py` takes sigma from trailing bars only (the paper used
   the whole sample). BVC is a function of the bar's own return, so never regress that return on it.

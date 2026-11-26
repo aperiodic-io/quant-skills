@@ -31,6 +31,13 @@ import qsio
 from to_canonical import map_bars
 
 PRICING = "https://aperiodic.io/pricing"
+# Metrics dataset ids (catalog of 2026-11-24, references/catalog.md), plus the SDK's `vwap` and
+# `twap` helpers that read `vtwap`. Raw tables are not bars: they go through aperiodic.get_raw.
+METRICS = {"flow", "trade_size", "range", "impact", "updownticks", "run_structure", "returns",
+           "slippage", "basis", "funding", "open_interest", "derivative_price", "ohlcv", "vtwap",
+           "vwap", "twap", "l1_price", "l1_imbalance", "l1_liquidity", "l2_imbalance",
+           "l2_liquidity", "flow_indices", "positioning"}
+RAW = {"trades", "quotes", "mark_price", "index_price", "funding_rate"}
 FREE_TEXT = ("Free with no key: every metrics dataset on the BTC-USDT perp (Binance, 5m, May 2025) "
              "and the NVDA-USDT perp (Binance, 1h, July 2026). A free account adds every metrics "
              "dataset for Q3 2026 on BTC, ETH, SOL and 10 RWA perps, hourly to daily bars.")
@@ -63,6 +70,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", required=True, help="output .parquet path")
     a = p.parse_args(argv)
 
+    ds = a.dataset.removeprefix("raw:")
+    if a.dataset.startswith("raw:") or (ds in RAW and ds not in METRICS):
+        raise SystemExit(f"'{a.dataset}' is a raw table (ticks), not bars; this script fetches metrics. "
+                         f'Use aperiodic.get_raw(dataset="{ds}", ...) as SKILL.md shows, or the MCP '
+                         "server's get_data, then to_canonical.py --kind " + ds)
+    if a.dataset not in METRICS:
+        raise SystemExit(f"unknown metrics dataset '{a.dataset}'; one of {', '.join(sorted(METRICS))} "
+                         "(references/catalog.md)")
     if a.sample and (a.exchange or a.symbol or a.interval):
         raise SystemExit("--sample fixes the venue, symbol and interval; drop --exchange, --symbol "
                          "and --interval, or drop --sample to fetch that series with your key.")
@@ -79,6 +94,11 @@ def main(argv: list[str] | None = None) -> int:
         status = getattr(exc, "status_code", None)
         if status in (401, 403) or "No API key" in str(exc):
             return refused(a, status or "no key", str(exc))
+        if status == 404:
+            raise SystemExit(f"Aperiodic has no {a.dataset} for {a.symbol or a.sample} on "
+                             f"{a.exchange or 'binance-futures'} at {a.interval or 'that interval'} "
+                             f"(HTTP 404). Check the symbol with find_symbols and the dataset's "
+                             f"intervals and start dates in references/catalog.md.") from None
         raise
     if df.empty:
         print("Aperiodic returned no files for this range (missing period?). Nothing written. "

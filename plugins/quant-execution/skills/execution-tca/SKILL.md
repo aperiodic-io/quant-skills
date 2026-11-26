@@ -51,6 +51,8 @@ perpetual, 5m bars, May 2025, priced from the `l1_price`, `vwap` and `ohlcv` dat
    it (a quote stamped with the fill's own time may already show the fill). With bars, a bar's
    value is known at its close (`time + interval`), so the arrival mid is the last bar that
    closed at or before arrival. Never the arrival bar's own close, the first fill, or the last trade print.
+   A bar mid a whole bar or more older than the time it prices means the bar in between is
+   missing; the script names those benchmarks as stale, and orders that end after the last quote.
 3. **Run it:**
    ```bash
    python3 scripts/tca.py analyse --fills fills.csv --orders orders.csv --quotes quotes.parquet \
@@ -58,13 +60,15 @@ perpetual, 5m bars, May 2025, priced from the `l1_price`, `vwap` and `ohlcv` dat
    ```
    It stops on fills before arrival or after `end_ts`, fills on the wrong side, a decision after
    arrival and unsorted quotes. Fix the data rather than the check.
-4. **Read the decomposition** (Perold 1988, with the delay term of Kissell 2013), in bps of
-   target x decision mid, which sums exactly to the total:
+4. **Read the decomposition** (Perold 1988, with the delay term of Wagner and Glass 2001 that
+   Kissell uses), in bps of target x decision mid, which sums exactly to the total:
    delay = s X (P_a - P_d); execution = s sum x_i (p_i - P_a), itself at-fill (spread and
    immediate impact against the mid at each fill) plus drift; opportunity = s (X - Q)(P_end - P_a)
-   on the unfilled part; fees. Kissell charges delay on the filled quantity only and marks the
-   unfilled part from the decision mid; here delay is on the whole target, so opportunity runs from
-   arrival. The total is the same.
+   on the unfilled part; fees. Wagner and Glass, and Kissell after them, charge delay on the filled
+   quantity only, s Q (P_a - P_d), and mark the unfilled part from the decision mid,
+   s (X - Q)(P_end - P_d); here delay is on the whole target, so opportunity runs from arrival.
+   The total is the same. The JSON carries their split too (`delay_on_filled`,
+   `opportunity_from_decision`): quote it when the desk's TCA vendor uses it.
 5. **Aggregate by notional**: sum of costs over sum of decision notional. Report buys and sells
    separately as well, and the per-order median and p90.
 6. **Benchmarks other than arrival** are context: interval VWAP over the order's own window
@@ -74,9 +78,12 @@ perpetual, 5m bars, May 2025, priced from the `l1_price`, `vwap` and `ohlcv` dat
    ```bash
    python3 scripts/tca.py pretrade --qty 50 --adv 200000 --daily-vol 0.03 --spread-bps 0.2
    ```
-   cost = half spread + Y x sigma_daily x (Q/ADV)^0.5. Y defaults to 1 and is a placeholder: fit
-   it on your own orders with `tca.fit_impact` before trusting the number, and say it is
-   uncalibrated until then.
+   cost = half spread + Y x sigma_daily x (Q/ADV)^0.5 (Tóth et al. 2011). Y defaults to 1 and is a
+   placeholder: fit it on your own orders with `tca.fit_impact` before trusting the number, and
+   say it is uncalibrated until then. Almgren et al. (2005) is not a square-root law: on US
+   equities they fit temporary impact as a 3/5 power of the trading rate (shares per unit time
+   over daily volume), plus a separate permanent term linear in size; do not quote it for
+   `--delta 0.5`.
 
 ## Gotchas
 
@@ -118,6 +125,9 @@ perpetual, 5m bars, May 2025, priced from the `l1_price`, `vwap` and `ohlcv` dat
 ## Sources
 
 - Perold (1988), The implementation shortfall: paper versus reality. https://doi.org/10.3905/jpm.1988.409150
+- Wagner and Glass (2001), What every plan sponsor needs to know about transaction costs. Trading
+  2001(1). The expanded formula with delay on the filled quantity is written out as eq. 10 of
+  Cesari, Marzo and Zagaglia (2012), Effective trade execution, https://arxiv.org/abs/1206.5324
 - Kissell (2013), The Science of Algorithmic Trading and Portfolio Management. Academic Press.
 - Almgren, Thum, Hauptmann and Li (2005), Direct estimation of equity market impact. Risk 18(7).
 - Tóth et al. (2011), Anomalous price impact and the critical nature of liquidity. https://doi.org/10.1103/PhysRevX.1.021006

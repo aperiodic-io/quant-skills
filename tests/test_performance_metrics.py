@@ -131,6 +131,8 @@ def test_sharpe_interval_coverage_normal():
 
 # ----------------------------------------------------------------------------- libraries
 def test_agrees_with_quantstats_and_empyrical_given_the_periods():
+    pytest.importorskip("quantstats")
+    pytest.importorskip("empyrical")
     s = _daily()
     for ppy, rf in ((365, 0.0), (365, 0.04), (105120, 0.0)):
         chk = metrics.library_check(s.to_numpy(), ppy, rf=rf, times=s.index)
@@ -140,8 +142,8 @@ def test_agrees_with_quantstats_and_empyrical_given_the_periods():
 
 
 def test_library_defaults_are_equity_defaults():
-    import empyrical as ep
-    import quantstats as qs
+    ep = pytest.importorskip("empyrical")
+    qs = pytest.importorskip("quantstats")
     s = _daily()
     ours = metrics.compute(s.to_numpy(), 365)
     qs_default, ep_default = qs.stats.sharpe(s), ep.sharpe_ratio(s.values)
@@ -152,7 +154,7 @@ def test_library_defaults_are_equity_defaults():
 
 
 def test_empyrical_risk_free_is_per_period():
-    import empyrical as ep
+    ep = pytest.importorskip("empyrical")
     s = _daily()
     wrong = ep.sharpe_ratio(s.values, risk_free=0.04, annualization=365)
     right = ep.sharpe_ratio(s.values, risk_free=1.04 ** (1 / 365) - 1, annualization=365)
@@ -172,6 +174,7 @@ def test_sortino_over_all_periods_not_losers_only():
 
 
 def test_tearsheet_uses_the_periods(tmp_path):
+    pytest.importorskip("quantstats")
     rng = np.random.default_rng(42)
     idx = pd.date_range("2025-05-01", periods=8640, freq="5min", tz="UTC")
     r = rng.normal(1.5e-5, 1.2e-3, len(idx))
@@ -199,7 +202,7 @@ def test_cli_end_to_end(tmp_path, capsys):
 # ----------------------------------------------------------------------------- network demos
 @pytest.mark.network
 def test_btc_5m_free_sample_domain_check_1_8(capsys):
-    import quantstats as qs
+    qs = pytest.importorskip("quantstats")
     res = metrics.main(["--source", "aperiodic", "--sample", "btc-5m", "--bootstrap", "0"])
     capsys.readouterr()
     df = qsio.fetch_aperiodic("ohlcv", sample="btc-5m")
@@ -280,3 +283,93 @@ def test_weekly_bars_are_52_on_either_calendar():
     print("weekly bars, periods a year (24/7, equity):", got, "| monthly:",
           metrics.resolve_periods(pd.Series(pd.date_range("2015-01-31", periods=24, freq="ME", tz="UTC")))[0])
     assert got == [52, 52]  # equity was 252 / 7 = 36
+
+
+# ----------------------------------------------------------------------------- regressions (round 2)
+def test_newey_west_sharpe_se_is_mertens_at_lag_0_and_covers_autocorrelated_returns():
+    from scipy.signal import lfilter
+    rng = np.random.default_rng(2)
+    x = rng.standard_t(5, 1000) * 0.01 + 0.002
+    d = x - x.mean()
+    s = math.sqrt((d ** 2).mean())
+    sr, g3, g4 = x.mean() / s, (d ** 3).mean() / s ** 3, (d ** 4).mean() / s ** 4
+    assert metrics.sharpe_se_hac(x, 0) == pytest.approx(math.sqrt((1 - g3 * sr + (g4 - 1) / 4 * sr ** 2) / 1000), rel=1e-12)
+    rho, T, reps, mu = 0.5, 600, 1000, 0.1
+    cover = {"iid": 0, "newey_west": 0}
+    for _ in range(reps):
+        y = mu + lfilter([1.0], [1.0, -rho], rng.normal(0, math.sqrt(1 - rho ** 2), T + 200))[200:]
+        est = y.mean() / y.std(ddof=1)
+        cover["iid"] += abs(est - mu) <= 1.959964 * metrics.sharpe_se(est, T)
+        cover["newey_west"] += abs(est - mu) <= 1.959964 * metrics.sharpe_se_hac(y, metrics.newey_west_lags(T))
+    got = {k: f"{v / reps:.0%}" for k, v in cover.items()}
+    print(f"95% Sharpe interval coverage, AR(1) 0.5, T = {T}, {reps} samples:", got)
+    assert got == {"iid": "75%", "newey_west": "90%"}  # SKILL.md quotes both
+
+
+def test_lo_adjusted_sharpe_gets_an_interval_on_its_own_scale():
+    """The bootstrap interval was for the sqrt(q)-scaled Sharpe, yet SKILL.md said to quote it with
+    the Lo-adjusted point: 0.90 beside [0.48, 2.37] on the smoothed monthly fund."""
+    from scipy.signal import lfilter
+    rng = np.random.default_rng(11)
+    r = 0.006 + lfilter([1.0], [1.0, -0.5], rng.normal(0, 0.02, 120)) * np.sqrt(0.75)
+    res = metrics.compute(r, 12, bootstrap=1000, seed=0)
+    pt, nw, bs = res["sharpe_annual_lo"], res["sharpe_ci95_annual_lo"], res["sharpe_ci95_annual_lo_bootstrap"]
+    print(f"smoothed monthly: Lo-adjusted {pt:.2f}, Newey-West [{nw[0]:.2f}, {nw[1]:.2f}], bootstrap "
+          f"[{bs[0]:.2f}, {bs[1]:.2f}]; sqrt(12) bootstrap {[round(x, 2) for x in res['sharpe_ci95_annual_bootstrap']]}; "
+          f"MinTRL {res['min_trl_days']:.0f} days, Newey-West {res['min_trl_days_hac']:.0f}")
+    assert nw[0] < pt < nw[1] and bs[0] < pt < bs[1]
+    scale = res["lo_eta"] / math.sqrt(12)
+    assert bs == pytest.approx([x * scale for x in res["sharpe_ci95_annual_bootstrap"]], rel=1e-12)
+    assert res["min_trl_days_hac"] > 2 * res["min_trl_days"] and res["psr_vs_0_hac"] < res["psr_vs_0"]
+    md = metrics.markdown(dict(res, warnings=[]), "x", "12")
+    assert "Newey-West" in md.split("Sharpe, Lo-adjusted")[1].split("\n")[0]
+
+
+def test_cagr_and_time_under_water_take_the_dates_when_bars_are_missing():
+    rng = np.random.default_rng(4)
+    t = pd.date_range("2024-01-01", periods=731, freq="D", tz="UTC")
+    r = rng.normal(0.0008, 0.01, 731)
+    keep = np.ones(731, bool)
+    keep[100:200] = False  # the strategy was off for 100 days and the log has no rows for them
+    full = metrics.compute(np.where(keep, r, 0.0), 365, times=pd.Series(t), interval_seconds=86400)
+    gappy = metrics.compute(r[keep], 365, times=pd.Series(t[keep]), interval_seconds=86400)
+    rows = (1 + gappy["total_return"]) ** (365 / keep.sum()) - 1
+    print(f"CAGR, 731 days with 100 missing: {gappy['cagr']:.4%} (dates), {full['cagr']:.4%} (zero-filled), "
+          f"{rows:.4%} (counting rows)")
+    assert gappy["cagr"] == pytest.approx(full["cagr"], rel=1e-12) and rows > gappy["cagr"] + 0.01
+    # a loss before 26 missing days, recovered after them: 29 calendar days under water, not 3
+    days = pd.Series(pd.to_datetime(["2024-01-01", "2024-01-02", "2024-01-03", "2024-01-30", "2024-01-31"], utc=True))
+    res = metrics.compute(np.array([0.01, -0.1, 0.0, 0.2, 0.0]), 365, times=days, interval_seconds=86400)
+    assert res["longest_underwater_periods"] == 3 and res["longest_underwater_days"] == pytest.approx(29.0)
+    assert res["cagr"] is None
+
+
+def test_percent_returns_under_one_are_flagged():
+    r = np.clip(np.random.default_rng(1).normal(0.05, 0.3, 365), -0.95, 0.95)  # 0.3 meaning 0.3%
+    res = metrics.compute(r, 365)
+    assert any("percent" in w for w in res["warnings"])
+    assert not any("percent" in w for w in metrics.compute(r / 100, 365)["warnings"])
+
+
+def test_ljung_box_from_the_fft_autocorrelations_matches_statsmodels():
+    from statsmodels.stats.diagnostic import acorr_ljungbox
+    from statsmodels.tsa.stattools import acf
+    rng = np.random.default_rng(3)
+    for x in (rng.normal(0, 1, 500), np.convolve(rng.normal(0, 1, 2000), [1, 0.3], "same")):
+        lags = metrics.newey_west_lags(len(x))
+        want = float(acorr_ljungbox(x, lags=[lags])["lb_pvalue"].iloc[0])
+        assert metrics.ljung_box_p(acf(x, nlags=lags, fft=True)[1:], len(x)) == pytest.approx(want, rel=1e-9, abs=1e-300)
+
+
+def test_row_date_mismatch_says_which_way():
+    """Fewer rows than the dates span is gaps; more rows is a calendar with extra bars (here every
+    weekday on a 252-day calendar, holidays kept). Either way CAGR takes its years from the dates."""
+    rng = np.random.default_rng(0)
+    gappy = pd.Series(pd.date_range("2024-01-01", periods=400, freq="1D", tz="UTC")).iloc[::2]
+    res = metrics.compute(rng.normal(0, 0.01, len(gappy)), 365, times=gappy.reset_index(drop=True),
+                          interval_seconds=86400)
+    assert any("missing" in w for w in res["warnings"])
+    wk = pd.Series(pd.bdate_range("2022-01-03", "2024-12-31", tz="UTC"))
+    res = metrics.compute(rng.normal(0, 0.01, len(wk)), 252, times=wk, interval_seconds=86400)
+    msg = [w for w in res["warnings"] if "span" in w]
+    assert msg and "more bars than the calendar allows" in msg[0] and "missing" not in msg[0]

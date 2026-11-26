@@ -9,7 +9,7 @@ Three inputs, one report:
           -> signed taker volume, imbalance = net / total, net / trailing volume
   bars    bars with taker buy and taker sell volume (e.g. Aperiodic `flow` + `ohlcv`)
 
-Then two regressions with Newey-West (HAC) errors:
+Then two regressions with HAC errors (Newey-West; Hansen-Hodrick for overlapping h > 1):
   contemporaneous  return over the SAME bar on the bar's flow: explains impact, cannot be traded
   predictive       return from (bar close + latency) over the next h bars: the tradable question
 
@@ -40,17 +40,12 @@ _SELL = {"sell", "s", "ask", "a", "-1", "-1.0", "short"}
 
 # ----------------------------------------------------------------------------- loading
 def parse_time(s: pd.Series) -> pd.Series:
-    """UTC timestamps from datetimes, ISO strings or epochs (unit guessed by size; fractional
-    float epochs keep their fraction)."""
-    if s.isna().any():
-        raise SystemExit(f"'{s.name}' has {int(s.isna().sum())} missing timestamps; drop those rows")
-    if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
-        mx = float(np.nanmax(np.abs(s.to_numpy(dtype="float64"))))
-        unit = "ns" if mx > 1e17 else "us" if mx > 1e14 else "ms" if mx > 1e11 else "s"
-        print(f"note: '{s.name}' is a numeric epoch; read as {unit}", file=sys.stderr)
-        v = s.astype("int64") if pd.api.types.is_integer_dtype(s) else s.astype("float64")
-        return pd.to_datetime(v, unit=unit, utc=True)
-    return pd.to_datetime(s, utc=True)
+    """UTC timestamps from datetimes, ISO strings or epochs (qsio.to_utc: the unit from the
+    magnitude, float epochs to the microsecond; mixed units and zero placeholders are refused)."""
+    try:
+        return qsio.to_utc(s, str(s.name))
+    except ValueError as exc:
+        raise SystemExit(f"error: {exc}") from None
 
 
 TIME_COLS = ["ts_recv", "ts_event", "time", "transact_time", "exchange_timestamp", "timestamp", "T"]
@@ -106,8 +101,8 @@ def tick_rule(price) -> np.ndarray:
 
 def lee_ready(trade_ts, price, quote_ts, mid) -> np.ndarray:
     """Lee and Ready (1991): above the prevailing mid is a buy, below a sell, at the mid the tick
-    rule. Prevailing = last quote strictly before the trade (no 5-second lag: that was for 1990
-    NYSE reporting delays)."""
+    rule. Prevailing = last quote strictly before the trade (no 5-second lag: that corrected NYSE
+    quotes recorded ahead of the trades that triggered them, not exchange-stamped crypto data)."""
     p = np.asarray(price, dtype="float64")
     m = asof_before(quote_ts, mid, trade_ts)
     s = np.sign(p - m)
@@ -175,16 +170,24 @@ def asof_before(ev_ts, ev_val, query_ts) -> np.ndarray:
     return out
 
 
-def regress(x, y, maxlags: int) -> dict:
-    """OLS y = a + b x with Newey-West errors. Returns slope, t, R2, n."""
+def regress(x, y, maxlags: int, kernel: str = "bartlett") -> dict:
+    """OLS y = a + b x with HAC errors: Newey-West (Bartlett) by default; kernel="uniform" is
+    Hansen-Hodrick, for h-bar returns that overlap by h-1 bars. Returns slope, t, R2, n, the
+    kernel and lags used."""
     import statsmodels.api as sm
     d = pd.DataFrame({"x": np.asarray(x, dtype="float64"), "y": np.asarray(y, dtype="float64")})
     d = d.replace([np.inf, -np.inf], np.nan).dropna()
     if len(d) < 30 or d["x"].std() == 0:
-        return {"slope": float("nan"), "t": float("nan"), "r2": float("nan"), "n": int(len(d))}
-    res = sm.OLS(d["y"], sm.add_constant(d["x"])).fit(cov_type="HAC", cov_kwds={"maxlags": maxlags})
+        return {"slope": float("nan"), "t": float("nan"), "r2": float("nan"), "n": int(len(d)),
+                "hac": f"{kernel}, {maxlags} lags"}
+    ols = sm.OLS(d["y"], sm.add_constant(d["x"]))
+    res = ols.fit(cov_type="HAC", cov_kwds={"maxlags": maxlags, "kernel": kernel})
+    used = f"{kernel}, {maxlags} lags"
+    if not np.isfinite(res.tvalues["x"]) and kernel == "uniform":  # uniform weights can go non-positive
+        res = ols.fit(cov_type="HAC", cov_kwds={"maxlags": maxlags})
+        used = f"bartlett, {maxlags} lags (uniform was not positive)"
     return {"slope": float(res.params["x"]), "t": float(res.tvalues["x"]),
-            "r2": float(res.rsquared), "n": int(len(d))}
+            "r2": float(res.rsquared), "n": int(len(d)), "hac": used}
 
 
 def newey_west_lags(n: int, h: int = 1) -> int:
@@ -284,8 +287,11 @@ def analyse(bars: pd.DataFrame, feature: str, horizons: list[int], drop_empty: b
     n = len(d)
     out = {"feature": feature, "bars": int(n), "empty_bars_dropped": dropped}
     out["contemporaneous"] = regress(d[feature], d["ret"], newey_west_lags(n, 1))
-    out["predictive"] = {str(h): regress(d[feature], d[f"fwd_{h}"], newey_west_lags(n, h))
-                         for h in horizons}
+    # h = 1: Newey-West. h > 1: the h-bar returns overlap by h-1 bars, and Bartlett weights at h lags
+    # under-count that overlap for a persistent feature (too many false rejections, see the tests);
+    # Hansen-Hodrick's uniform weights over h-1 lags hold the size, as in signal-evaluation.
+    out["predictive"] = {str(h): regress(d[feature], d[f"fwd_{h}"], newey_west_lags(n, 1)) if h == 1 else
+                         regress(d[feature], d[f"fwd_{h}"], h - 1, kernel="uniform") for h in horizons}
     c = out["contemporaneous"]
     out["side_check"] = ("inverted?" if (c["slope"] < 0 and c["t"] < -3) else
                          "ok" if (c["slope"] > 0 and c["t"] > 3) else "inconclusive")
@@ -305,11 +311,12 @@ def render(res: dict, provenance: str, mode: str, convention: str | None, latenc
               + (f" ({res['missing_bars']} missing bars left empty, so no return spans a gap)"
                  if res.get("missing_bars") else "")
               + ".", f"Latency assumed: {lat}.", "",
-              "| regression | horizon | slope | t (HAC) | R^2 | n |", "|---|---|---|---|---|---|",
-              f"| contemporaneous: same bar's return | 0 | {c['slope']:.4g} | {c['t']:.2f} | {c['r2']:.4f} | {c['n']} |"]
+              "| regression | horizon | slope | t (HAC) | R^2 | n | HAC |", "|---|---|---|---|---|---|---|",
+              f"| contemporaneous: same bar's return | 0 | {c['slope']:.4g} | {c['t']:.2f} | {c['r2']:.4f} | "
+              f"{c['n']} | {c['hac']} |"]
     for h, r in res["predictive"].items():
         lines.append(f"| predictive: return after close + latency | {h} bar(s) | {r['slope']:.4g} | "
-                     f"{r['t']:.2f} | {r['r2']:.4f} | {r['n']} |")
+                     f"{r['t']:.2f} | {r['r2']:.4f} | {r['n']} | {r['hac']} |")
     p1 = next(iter(res["predictive"].values()))
     lines += ["", f"Contemporaneous R^2 {c['r2']:.4f} vs predictive R^2 {p1['r2']:.4f} at the first horizon.",
               "The contemporaneous fit measures price impact: the bar's flow and the bar's return are the "
@@ -415,6 +422,10 @@ def main(argv=None) -> int:
                 quotes = quotes[~badq].reset_index(drop=True)
             quotes["_mid"] = (quotes[bp] + quotes[apx]) / 2
         sign = sign_trades(tr, convention, side_col, price_col, quotes)
+        if convention == "okx" and args.contract_value == 1.0:
+            print("note: OKX swap sizes are contracts; pass --contract-value (the instrument's ctVal, "
+                  "BTC-USDT-SWAP 0.01) or net and net_norm stay in contracts (imbalance is unit-free)",
+                  file=sys.stderr)
         size = tr[size_col].astype("float64").to_numpy() * args.contract_value
         interval = args.interval or "1m"
         if quotes is not None:

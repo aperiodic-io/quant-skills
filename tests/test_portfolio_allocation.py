@@ -123,6 +123,7 @@ def test_skfolio_variants_against_the_paper():
     gap_single = np.abs(s * 100 - EXHIBIT7_HRP).max()
     assert np.abs(s - w_direct).max() < 1e-12        # skfolio single/Pearson/variance/no-OLO = 'direct'
     assert np.abs(p - w_paper).max() < 1e-12         # ... and = the paper with d-tilde
+    assert round(gap_default, 2) == 7.45 and round(gap_single, 2) == 7.83          # SKILL.md
     print(f"paper example vs Exhibit 7: skfolio default up to {gap_default:.2f} pp, skfolio "
           f"single/Pearson/variance/no-OLO up to {gap_single:.2f} pp (= 'direct' to "
           f"{np.abs(s - w_direct).max():.0e}), skfolio with d-tilde = paper to {np.abs(p - w_paper).max():.0e}")
@@ -144,10 +145,21 @@ def test_check_1_12_factor_example():
     w_paper, _ = allocate.hrp(cov, corr, "ldp2016")
     d = HierarchicalRiskParity().fit(ret.to_numpy()).weights_
     s = _skfolio_single_no_olo().fit(ret.to_numpy()).weights_
-    print(f"1.12 factor example: skfolio default vs 'direct' up to {np.abs(d - w_direct).max():.2%}; "
+    print(f"1.12 factor example: skfolio default vs 'direct' up to {np.abs(d - w_direct).max() * 100:.2f} pp; "
           f"skfolio single/no-OLO vs 'direct' {np.abs(s - w_direct).max():.0e}; 'direct' vs the paper's "
-          f"d-tilde up to {np.abs(w_direct - w_paper).max():.2%}")
+          f"d-tilde up to {np.abs(w_direct - w_paper).max() * 100:.2f} pp")
     assert np.abs(s - w_direct).max() < 1e-12
+    assert round(np.abs(d - w_direct).max() * 100, 2) == 10.40                       # SKILL.md
+    assert round(np.abs(w_direct - w_paper).max() * 100, 2) == 11.77                 # SKILL.md
+
+
+def test_pyportfolioopt_hrp_reads_a_name_scipy_no_longer_has():
+    """SKILL.md: PyPortfolioOpt's HRPOpt.optimize checks linkage_method against
+    scipy.cluster.hierarchy._LINKAGE_METHODS (still so in PyPortfolioOpt 1.6.0). Older scipy
+    (1.14, requirements.txt's lower bound) still has the name; the pinned scipy does not."""
+    if hasattr(sch, "_LINKAGE_METHODS"):
+        pytest.skip("this scipy still has _LINKAGE_METHODS")
+    assert not hasattr(sch, "_LINKAGE_METHODS")
 
 
 def test_diagonal_covariance_gives_inverse_variance():
@@ -175,6 +187,58 @@ def test_erc_risk_contributions_equal():
         assert np.all(w > 0) and abs(w.sum() - 1) < 1e-12
     assert worst < 1e-8
     print(f"ERC: max |risk contribution - 1/n| = {worst:.1e}")
+
+
+def test_erc_refuses_a_singular_covariance(tmp_path):
+    """C = -(A + B) / 2 exactly: the long-only mix (1, 1, 2) / 4 has zero variance, so no ERC
+    portfolio exists. erc() used to return that mix, 25/25/50, as "ERC" with risk shares of 1e14."""
+    rng = np.random.default_rng(0)
+    a = rng.normal(0, 0.01, (500, 2))
+    R = np.c_[a, -(a[:, 0] + a[:, 1]) / 2]
+    with pytest.raises(ValueError, match="did not converge"):
+        allocate.erc(np.cov(R, rowvar=False))
+    p = tmp_path / "s.csv"
+    t = pd.date_range("2026-01-01", periods=500, freq="1h", tz="UTC")
+    pd.DataFrame(R, index=t, columns=list("ABC")).rename_axis("time").reset_index().to_csv(p, index=False)
+    with pytest.raises(SystemExit, match="erc: ERC did not converge"):
+        allocate.main(["--input", str(p), "--interval", "1h", "--methods", "erc"])
+    # fewer rows than assets in a rolling window: refused before it can happen
+    R = pd.DataFrame(rng.normal(0, 0.01, (300, 40)), index=pd.date_range("2026-01-01", periods=300, freq="1D", tz="UTC"))
+    with pytest.raises(SystemExit, match="needs at least 80 rows"):
+        allocate.rolling(R, "erc", 30, 30, "sample", "ldp2016", 0.0)
+    assert len(allocate.rolling(R, "erc", 30, 30, "ledoit-wolf", "ldp2016", 0.0)["weights"]) == 9
+
+
+def test_few_rows_refused_for_sample_but_allowed_for_ledoit_wolf(tmp_path):
+    """The message said "use --cov ledoit-wolf", and then refused ledoit-wolf with the same message."""
+    rng = np.random.default_rng(0)
+    t = pd.date_range("2026-01-01", periods=30, freq="1D", tz="UTC")
+    p = tmp_path / "few.csv"
+    pd.DataFrame(rng.normal(0, 0.03, (30, 20)), index=t).add_prefix("C").rename_axis("time").reset_index().to_csv(p, index=False)
+    with pytest.raises(SystemExit, match="ledoit-wolf"):
+        allocate.main(["--input", str(p), "--interval", "1d"])
+    out = tmp_path / "o.json"
+    allocate.main(["--input", str(p), "--interval", "1d", "--cov", "ledoit-wolf", "--methods", "erc,hrp",
+                   "--json", str(out)])
+    res = json.loads(out.read_text())
+    assert res["ledoit_wolf_shrinkage"] > 0.5 and abs(sum(res["weights"]["erc"].values()) - 1) < 1e-12
+
+
+def test_price_panel_without_prices_flag_is_refused(tmp_path):
+    """A wide price panel read as returns gave SOL 96% by 'inverse vol' (price variance)."""
+    rng = np.random.default_rng(0)
+    t = pd.date_range("2026-01-01", periods=500, freq="1h", tz="UTC")
+    px = pd.DataFrame(np.exp(np.cumsum(rng.normal(0, 0.01, (500, 3)), axis=0)) * [60000, 3000, 150],
+                      index=t, columns=["BTC", "ETH", "SOL"]).rename_axis("time")
+    p = tmp_path / "px.csv"
+    px.reset_index().to_csv(p, index=False)
+    with pytest.raises(SystemExit, match="look like prices"):
+        allocate.main(["--input", str(p), "--interval", "1h"])
+    with pytest.raises(SystemExit, match="choose from"):
+        allocate.main(["--input", str(p), "--interval", "1h", "--prices", "--methods", "erc,hrpp"])
+    out = tmp_path / "o.json"
+    allocate.main(["--input", str(p), "--interval", "1h", "--prices", "--methods", "ivol", "--json", str(out)])
+    assert max(json.loads(out.read_text())["weights"]["ivol"].values()) < 0.6
 
 
 def test_rolling_weights_use_past_only(tmp_path):
@@ -278,8 +342,46 @@ def test_vol_target_charges_the_first_position():
     first = w.first_valid_index()
     turn = w.fillna(0).diff().abs().fillna(0)
     assert turn[first] == w[first] > 0
-    assert res["turnover_per_year"] == pytest.approx(turn.loc[res["scaled"].index].sum() / res["bars"] * 8760)
+    # each later trade brings the drifted exposure back to target: e (1 + r) / (1 + e r) -> w
+    e = res["held"]
+    drifted = (e * (1 + r) / (1 + e * r)).shift(1).fillna(0.0)
+    trades = (e - drifted).abs()
+    assert trades[first] == w[first] and np.allclose(e[w.notna()], w[w.notna()])
+    assert res["turnover_per_year"] == pytest.approx(trades.loc[res["scaled"].index].sum() / res["bars"] * 8760)
     assert res["scaled"][first] == pytest.approx(w[first] * r[first] - w[first] * 10 / 1e4)
+
+
+def _five_minute_path(n=60000, seed=12):
+    rng = np.random.default_rng(seed)
+    r = rng.normal(0, 0.0015, n) * np.sqrt(rng.gamma(4, 1 / 4, n))
+    return pd.Series(r, index=pd.date_range("2026-01-01", periods=n, freq="5min", tz="UTC"))
+
+
+def test_vol_target_turnover_counts_the_drift_and_the_band_holds_it():
+    """Between bars the price moves the exposure off target; trading back is turnover. It used to
+    count only changes of the target, and the band only skipped target changes while the drift was
+    rebalanced for free."""
+    import qsio
+    r = _five_minute_path()
+    ppy, hlb = qsio.periods_per_year("5m"), vol_target.halflife_bars("7d", "5m")
+    full = vol_target.run(r, 0.2, ppy, hlb, 2, 0.0, 5)
+    band = vol_target.run(r, 0.2, ppy, hlb, 2, 0.1, 5)
+    w = full["weights"].fillna(0.0)
+    target_only = w.diff().abs().fillna(w.abs()).loc[full["scaled"].index].sum() / full["bars"] * ppy
+    print(f"5m bars, 7d half-life, 20% target: turnover {full['turnover_per_year']:.1f}x a year with the "
+          f"trades back to target, {target_only:.1f}x from target changes alone; band 0.1: "
+          f"{band['turnover_per_year']:.1f}x, realised vol {band['realised_vol']:.2%} (no band "
+          f"{full['realised_vol']:.2%})")
+    assert round(full["turnover_per_year"], 1) == 30.9 and round(target_only, 1) == 8.6       # SKILL.md
+    assert round(band["turnover_per_year"], 1) == 1.1                                         # SKILL.md
+    assert round(band["realised_vol"], 4) == 0.2044 and round(full["realised_vol"], 4) == 0.2001
+    # inside the band nothing trades and the held exposure is the drifted one
+    e = band["held"]
+    drifted = (e * (1 + r) / (1 + e * r)).shift(1).fillna(0.0)
+    idle = (e - drifted).abs() < 1e-15
+    assert idle[band["scaled"].index].mean() > 0.99
+    assert (np.abs(band["weights"] - drifted)[~idle & band["weights"].notna()].iloc[1:]
+            >= 0.1 * drifted.abs()[~idle & band["weights"].notna()].iloc[1:] - 1e-12).all()
 
 
 def test_vol_target_cli_checks(tmp_path):

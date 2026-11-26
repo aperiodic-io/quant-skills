@@ -87,7 +87,7 @@ def summarise(rows: list) -> dict:
 def table(cells: dict, meta: dict) -> str:
     models = sorted(meta, key=lambda m: (MODEL_ORDER.index(m) if m in MODEL_ORDER else 99, m))
     if not models:
-        return "_No results yet: run the `evals` workflow (Actions > evals > Run workflow)._"
+        return "_No published run yet. The cases are in each plugin's `evals/` folder. To fill this table, run the `evals` workflow; to run one plugin's cases yourself, `claude plugin eval` (see CONTRIBUTING.md)._"
     head = "| Skill | " + " | ".join(f"{m}: with / without (delta)" for m in models) + " | Meets the bar on |"
     sep = "|---|" + "---|" * len(models) + "---|"
     out = [head, sep]

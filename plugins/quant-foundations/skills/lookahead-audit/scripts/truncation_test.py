@@ -11,8 +11,11 @@ window, a negative shift, a backward fill).
     python3 truncation_test.py --feature pkg.features:build --source aperiodic --sample btc-5m --dataset flow
 
 The function takes the input DataFrame (sorted by time) and returns a DataFrame or Series with one
-row per input row (same index). Exit code 1 when any column leaks. Label functions leak by design;
-test features, not targets.
+row per input row (same index). Every column is compared: numbers within --tol, anything else
+(categories from pd.qcut, string signals, timestamps) by equality. A panel (several rows per time,
+one per asset: pass --key asset) is cut only between timestamps, so a cross-sectional rank or
+demeaning at one time is not mistaken for a leak. --polars hands the function a polars DataFrame.
+Exit code 1 when any column leaks. Label functions leak by design; test features, not targets.
 """
 from __future__ import annotations
 
@@ -50,6 +53,10 @@ def load_function(spec: str):
 
 
 def _as_frame(out, index, times=None) -> pd.DataFrame:
+    if not isinstance(out, (pd.DataFrame, pd.Series)) and hasattr(out, "to_pandas"):  # polars
+        out = (out.to_frame() if hasattr(out, "to_frame") and not hasattr(out, "columns") else out).to_pandas()
+        if len(out) == len(index):
+            out.index = index  # polars has no index: rows come back in input order
     if isinstance(out, pd.Series):
         out = out.to_frame(out.name if out.name is not None else "feature")
     if not isinstance(out, pd.DataFrame):
@@ -60,17 +67,38 @@ def _as_frame(out, index, times=None) -> pd.DataFrame:
     if len(out) != len(index) or not out.index.equals(index):
         raise SystemExit(f"the feature function returned {len(out)} rows for {len(index)} input rows; "
                          "return one row per input row with the input's index (do not dropna inside)")
-    return out.select_dtypes(include=[np.number, "bool"]).astype(float)
+    num = out.select_dtypes(include=[np.number, "bool"]).columns
+    # numbers as floats; categories, strings and timestamps as objects compared by equality
+    # (they used to be dropped, so a leaking pd.qcut label passed as "no look-ahead found")
+    return pd.DataFrame({c: (out[c].astype(float) if c in num else out[c].astype(object))
+                         for c in out.columns}, index=out.index)
 
 
 def _mismatch(a: np.ndarray, b: np.ndarray, tol: float) -> np.ndarray:
+    if a.dtype == object or b.dtype == object:
+        na, nb = pd.isna(a), pd.isna(b)
+        with np.errstate(invalid="ignore"):
+            ne = np.array([x != y for x, y in zip(a, b)], dtype=bool) if len(a) else np.zeros(0, bool)
+        return ~(na & nb) & ((na ^ nb) | (~na & ~nb & ne))
     both_nan = np.isnan(a) & np.isnan(b)
     diff = np.abs(a - b)
     return ~both_nan & (np.isnan(a) ^ np.isnan(b) | (diff > tol * np.maximum(1.0, np.abs(b))))
 
 
+def _wrap_polars(func):
+    """Hand the function a polars DataFrame built from the (pandas) input."""
+    try:
+        import polars as pl
+    except ImportError:
+        raise SystemExit("--polars needs the polars package (pip install polars)") from None
+    return lambda df: func(pl.from_pandas(df.reset_index(drop=True)))
+
+
 def truncation_test(func, df: pd.DataFrame, *, time_col: str = "time", cuts: int = 20,
-                    min_history: int | None = None, tol: float = 1e-12, seed: int = 0) -> dict:
+                    min_history: int | None = None, tol: float = 1e-12, seed: int = 0,
+                    polars: bool = False) -> dict:
+    if polars:
+        func = _wrap_polars(func)
     df = df.reset_index(drop=True)
     n = len(df)
     times = df[time_col] if time_col in df.columns else None
@@ -85,8 +113,16 @@ def truncation_test(func, df: pd.DataFrame, *, time_col: str = "time", cuts: int
     lo = min_history if min_history is not None else max(10, n // 5)
     if n - 2 <= lo:
         raise SystemExit(f"need more than {lo + 2} rows (have {n}); lower --min-history")
+    # cut only after the last row of a timestamp: in a panel (one row per asset and time) a cut
+    # inside a timestamp changes every cross-sectional feature of that time, which is not a leak
+    cand = np.arange(lo, n - 1)
+    if times is not None:
+        tv = pd.Index(times)
+        cand = cand[np.asarray(tv[cand] != tv[cand + 1])]
+    if not len(cand):
+        raise SystemExit(f"no cut point after row {lo}: need more timestamps; lower --min-history")
     rng = np.random.default_rng(seed)
-    ks = np.unique(np.r_[rng.choice(np.arange(lo, n - 1), size=min(cuts, n - 1 - lo), replace=False), n - 2])
+    ks = np.unique(np.r_[rng.choice(cand, size=min(cuts, len(cand)), replace=False), cand[-1]])
     res = {c: {"cuts_failed": 0, "first_leak_row": None, "max_abs_diff": 0.0, "rows_back": [],
               "share_back": []} for c in full.columns}
     for k in ks:
@@ -101,8 +137,11 @@ def truncation_test(func, df: pd.DataFrame, *, time_col: str = "time", cuts: int
                 r = res[c]
                 r["cuts_failed"] += 1
                 r["first_leak_row"] = int(bad[0]) if r["first_leak_row"] is None else min(r["first_leak_row"], int(bad[0]))
-                d = np.abs(np.nan_to_num(a[bad], nan=0.0) - np.nan_to_num(b[bad], nan=0.0))
-                r["max_abs_diff"] = max(r["max_abs_diff"], float(d.max()))
+                if a.dtype == object or b.dtype == object:
+                    r["max_abs_diff"] = float("nan")  # not a number: changed values, no size
+                else:
+                    d = np.abs(np.nan_to_num(a[bad], nan=0.0) - np.nan_to_num(b[bad], nan=0.0))
+                    r["max_abs_diff"] = max(r["max_abs_diff"], float(d.max()))
                 r["rows_back"].append(int(k - bad[0]))
                 r["share_back"].append((k - bad[0]) / max(k, 1))
     times = df[time_col] if time_col in df.columns else pd.Series(df.index)
@@ -119,7 +158,8 @@ def truncation_test(func, df: pd.DataFrame, *, time_col: str = "time", cuts: int
                      "window or filter, a negative shift, a backward fill or an interpolation")
         out["columns"][c] = {"leaks": leak, "cuts_failed": r["cuts_failed"], "of_cuts": len(ks),
                              "first_leak_time": None if not leak else str(times.iloc[r["first_leak_row"]]),
-                             "max_abs_diff": r["max_abs_diff"], "shape": shape}
+                             "max_abs_diff": None if r["max_abs_diff"] != r["max_abs_diff"] else r["max_abs_diff"],
+                             "shape": shape}
     return out
 
 
@@ -127,8 +167,9 @@ def report(res: dict) -> str:
     lines = ["| column | result | cuts failed | first leaking time | max abs diff | what it looks like |",
              "|---|---|---|---|---|---|"]
     for c, r in res["columns"].items():
+        diff = "not numeric" if r["max_abs_diff"] is None else f"{r['max_abs_diff']:.3g}"
         lines.append(f"| {c} | {'LEAK' if r['leaks'] else 'ok'} | {r['cuts_failed']}/{r['of_cuts']} | "
-                     f"{r['first_leak_time'] or '-'} | {r['max_abs_diff']:.3g} | {r['shape']} |")
+                     f"{r['first_leak_time'] or '-'} | {diff} | {r['shape']} |")
     leaks = [c for c, r in res["columns"].items() if r["leaks"]]
     lines.append("")
     lines.append(f"{len(leaks)} of {len(res['columns'])} columns leak: {leaks}" if leaks else
@@ -145,12 +186,30 @@ def main(argv=None) -> int:
     p.add_argument("--min-history", type=int, help="earliest cut row (default: a fifth of the rows)")
     p.add_argument("--tol", type=float, default=1e-12, help="relative tolerance (default 1e-12)")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--key", action="append", default=[],
+                   help="for a panel: the column that with time names a row, e.g. --key asset "
+                        "(repeat for several); the file may then hold one row per time and key")
+    p.add_argument("--polars", action="store_true", help="pass the function a polars DataFrame")
     p.add_argument("--json", help="write the result as JSON here")
     a = p.parse_args(argv)
-    df, prov = qsio.load_from_args(a)
+    if a.key and a.source == "file" and a.input:
+        try:
+            df = qsio.load_table(a.input, time_col=a.time_col, keys=tuple(a.key))
+        except (FileNotFoundError, ValueError) as exc:
+            raise SystemExit(f"error: {exc}") from None
+        if a.time_col in df.columns:  # time-major, each key's rows in their own order
+            df = df.sort_values(a.time_col, kind="stable").reset_index(drop=True)
+        prov = f"your file {a.input} (panel by {', '.join(a.key)})"
+    else:
+        try:
+            df, prov = qsio.load_from_args(a)
+        except SystemExit as exc:
+            if "duplicated" in str(exc) and not a.key:
+                raise SystemExit(f"{exc}\nA panel (one row per time and asset)? Pass --key asset.") from None
+            raise
     func = load_function(a.feature)
     res = truncation_test(func, df, time_col=a.time_col, cuts=a.cuts, min_history=a.min_history,
-                          tol=a.tol, seed=a.seed)
+                          tol=a.tol, seed=a.seed, polars=a.polars)
     print(f"## Truncation test: {a.feature} on {prov}\n\n{report(res)}")
     if a.json:
         Path(a.json).write_text(json.dumps(res, indent=2))

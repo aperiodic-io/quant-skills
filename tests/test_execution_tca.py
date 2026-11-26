@@ -289,3 +289,74 @@ def test_high_participation_flags_the_vwap_benchmark(capsys):
     assert abs(r.vs_vwap_bps) < r.vs_arrival_bps
     print(f"participation {r.participation:.0%}: vs VWAP {r.vs_vwap_bps:.2f} bps, vs arrival "
           f"{r.vs_arrival_bps:.2f} bps; flagged above 10% of window volume")
+
+
+# ------------------------------------------------------ regressions (review 2, 2026-11-26)
+
+def test_wagner_glass_kissell_split_has_the_same_total():
+    """Kissell (after Wagner and Glass 2001) charges delay on the filled quantity and marks the
+    unfilled part from the decision mid. On the eval's order C (12 of 15 filled) the two splits
+    swap 1.70 and 2.12 bps between delay and opportunity; the total is the same."""
+    o = tca.load_orders(EVAL / "orders.csv")
+    per = tca.shortfall(o, tca.load_fills(EVAL / "fills.csv"),
+                        tca.Market(quotes=pd.read_csv(EVAL / "quotes.csv")))
+    c = per.set_index("order_id").loc["C"]
+    print(f"order C: delay {c.delay_bps:.2f} + opportunity {c.opportunity_bps:.2f} (from arrival) = "
+          f"delay on filled {c.delay_on_filled_bps:.2f} + opportunity {c.opportunity_from_decision_bps:.2f} "
+          f"(from decision); total {c.total_bps:.2f} bps")
+    assert (round(c.delay_bps, 2), round(c.opportunity_bps, 2)) == (2.12, 1.70)
+    assert (round(c.delay_on_filled_bps, 2), round(c.opportunity_from_decision_bps, 2)) == (1.70, 2.12)
+    for _, r in per.iterrows():
+        assert r.delay + r.opportunity == pytest.approx(r.delay_on_filled + r.opportunity_from_decision,
+                                                        abs=1e-9)
+
+
+def test_a_missing_bar_before_arrival_is_named_as_a_stale_benchmark(capsys):
+    """With bars, the as-of join silently fell back past a missing bar. Arrival 14:15: the 14:10
+    bar (closing 14:15) is missing, so the mid is the 14:05 bar's, closed 5 minutes (one whole bar)
+    before arrival. With every bar present the mid used is never a whole bar old."""
+    bars = pd.DataFrame({"time": pd.date_range(T0, periods=8, freq="5min"),
+                         "mid": [100.0, 101, 102, 103, 104, 105, 106, 107]}).drop(index=2)
+    o = _orders([("A", "buy", 1, T0 + pd.Timedelta("15min"), T0 + pd.Timedelta("15min"),
+                  T0 + pd.Timedelta("30min"))]).assign(side=[1.0])
+    f = _fills([(T0 + pd.Timedelta("20min"), "A", 1, 104.0, 0.0)])
+    r = tca.shortfall(o, f, tca.Market(bars=bars, interval="5m")).iloc[0]
+    err = capsys.readouterr().err
+    assert r.arrival_mid == 101.0 and r.arrival_mid_age_s == 300.0      # the 14:05 bar, closed 14:10
+    assert "A decision" in err and "A arrival" in err and "stale" in err and "A end" not in err
+    full = pd.DataFrame({"time": pd.date_range(T0, periods=8, freq="5min"), "mid": 100.0})
+    tca.shortfall(o, f, tca.Market(bars=full, interval="5m"))
+    assert "stale" not in capsys.readouterr().err
+    q = _quotes([(T0, 100.0), (T0 + pd.Timedelta("20min"), 101.0)])      # quotes stop at 14:20
+    tca.shortfall(o, f, tca.Market(quotes=q))
+    assert "end after the last quote" in capsys.readouterr().err
+
+
+def test_vwap_window_from_an_unsorted_tape_and_bars_with_missing_values():
+    """The interval VWAP is a binary search on the sorted tape (2,000 orders on 2M prints went
+    from 27 s to 2 s); an unsorted tape gives the same answer. Bars with a missing vwap or
+    volume leave that bar out of both sums."""
+    rng = np.random.default_rng(2)
+    ts = T0 + pd.to_timedelta(rng.uniform(0, 3600, 5000), unit="s")
+    tr = pd.DataFrame({"_ts": ts, "_p": 100 + rng.normal(0, 1, 5000), "_q": rng.uniform(0.1, 2, 5000)})
+    m = tca.Market(quotes=_quotes([(T0, 100.0)]), trades=tr)
+    a, b = T0 + pd.Timedelta("10min"), T0 + pd.Timedelta("25min")
+    w = tr[(tr._ts >= a) & (tr._ts < b)]
+    vw, vol, _ = m.interval_vwap(a, b)
+    assert vw == pytest.approx((w._p * w._q).sum() / w._q.sum(), rel=1e-12) and vol == pytest.approx(w._q.sum())
+    bars = pd.DataFrame({"time": pd.date_range(T0, periods=6, freq="5min"), "close": 100.0,
+                         "vwap": [100, 101, np.nan, 103, 104, 105.0], "volume": [1, 1, 5, 1, np.nan, 1.0]})
+    vw, vol, _ = tca.Market(bars=bars, interval="5m").interval_vwap(T0, T0 + pd.Timedelta("30min"))
+    assert vol == 4.0 and vw == pytest.approx((100 + 101 + 103 + 105) / 4)
+
+
+def test_pretrade_refuses_impossible_inputs_and_takes_another_exponent(capsys):
+    with pytest.raises(SystemExit, match="must be positive"):
+        tca.main(["pretrade", "--qty", "-5", "--adv", "1000", "--daily-vol", "0.03", "--spread-bps", "1"])
+    assert tca.main(["pretrade", "--qty", "50", "--adv", "200000", "--daily-vol", "3",
+                     "--spread-bps", "0.2"]) == 0
+    assert "pass a decimal" in capsys.readouterr().err
+    est = tca.sqrt_law_bps(50, 200000, 0.03, 0.2, delta=0.6)        # Almgren et al. (2005): 3/5
+    print(f"pretrade 50 of 200,000 ADV at delta 0.6 (3/5): {est:.2f} bps (square root: "
+          f"{tca.sqrt_law_bps(50, 200000, 0.03, 0.2):.2f})")
+    assert est == pytest.approx(0.1 + 0.03 * (50 / 200000) ** 0.6 * 1e4)

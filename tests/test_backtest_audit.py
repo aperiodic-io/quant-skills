@@ -278,6 +278,9 @@ def test_bug_liquidation_the_close_never_saw(tmp_path):
     a = _write(tmp_path, bars, target, funding, res,
                ["--capital", "100", "--mmr", "0.005", *CLEAN_FLAGS])
     assert _status(a, 6) == "FAIL" and "never crossed" in a["checks"][5]["evidence"]
+    # SKILL.md's 90.46: 10 units from 100 on 100 of capital, less the 1 bp entry fee, mmr 0.005
+    assert a["liquidation"]["liquidation_price"] == pytest.approx((1000 - (100 - 1000 * FEE / 1e4)) / (10 * 0.995))
+    assert round(a["liquidation"]["liquidation_price"], 2) == 90.46 and round(100 * 0.9 / 0.995, 2) == 90.45
     print(f"liquidation at {a['liquidation']['max_leverage']:.0f}x:", a["checks"][5]["evidence"])
 
 
@@ -347,6 +350,17 @@ def test_demo_worked_example(capsys):
     assert a["verdict"] == "invalid" and st[1] == st[4] == st[5] == "FAIL"
     assert tv["signal-open"]["sharpe_gross"] > 100 > 0 > tv["next-open"]["sharpe_gross"]
     assert s["fills"] == 4098 and a["breakeven"]["breakeven_cost_bps_per_side"] < 0
+    # the quoted Sharpes are the strategy's own: what the naive backtest prints, and next-open
+    # fills at fixed notional (gross Sharpe does not depend on the costs that shrink the account)
+    assert round(tv["signal-open"]["sharpe_gross"], 1) == 131.2 and round(tv["next-open"]["sharpe_gross"], 2) == -2.63
+    u = user["net"] / (100_000 + user["net"].cumsum().shift(1).fillna(0.0))
+    assert rp.sharpe(u, "5m") == pytest.approx(tv["signal-open"]["sharpe_gross"], abs=0.01)
+    fixed = rp.summarize(rp.ledger(bars, target, interval="5m", sizing="fixed-notional", capital=1e5), 1e5)
+    assert fixed["sharpe_gross"] == pytest.approx(tv["next-open"]["sharpe_gross"], abs=0.01)
+    # under compounding c* is where the compounded total return is zero (-0.154 bp per side)
+    be = a["breakeven"]["breakeven_cost_bps_per_side"]
+    at_be = rp.ledger(bars, target, interval="5m", sizing="compound", capital=1e5, fee_bps=be, funding=funding)
+    assert abs(at_be["net_pnl"].sum()) < 1e-6 and round(be, 2) == -0.15
     with capsys.disabled():
         print(f"\nDEMO naive same-bar gross Sharpe {tv['signal-open']['sharpe_gross']:.1f}; "
               f"next-open gross Sharpe {tv['next-open']['sharpe_gross']:.2f}; "
@@ -463,3 +477,175 @@ def test_settlement_in_a_gap_fails_with_a_message(tmp_path):
         with pytest.raises(SystemExit) as e:
             main(argv)
         assert "gap" in str(e.value)
+
+
+# ----------------------------------------------------------------------------- regressions (review 2)
+def test_compound_gross_sharpe_does_not_depend_on_costs():
+    """Under compounding, gross PnL was divided by a gross-only equity path: as fees ate the
+    account the late returns shrank and the gross Sharpe moved with the fee (demo: -1.97 at 5 bp
+    instead of -2.63). It is now gross PnL over the net equity that sized the position."""
+    bars, funding = _random_perp(n=4000, phi=0.2, seed=5)
+    target = (bars["close"].diff().fillna(0) > 0).astype(float).to_numpy()
+    s = {fee: rp.summarize(rp.ledger(bars, target, interval="5m", sizing="compound", capital=1e5,
+                                     fee_bps=fee), 1e5)["sharpe_gross"] for fee in (0.0, 5.0, 20.0)}
+    fixed = rp.summarize(rp.ledger(bars, target, interval="5m", sizing="fixed-notional", capital=1e5),
+                         1e5)["sharpe_gross"]
+    print(f"\ncompound gross Sharpe at 0, 5, 20 bp: {s[0.0]:.3f}, {s[5.0]:.3f}, {s[20.0]:.3f}; "
+          f"fixed notional {fixed:.3f}")
+    assert abs(s[5.0] / s[0.0] - 1) < 0.01 and abs(s[20.0] / s[0.0] - 1) < 0.02
+    assert abs(s[0.0] / fixed - 1) < 0.02
+
+
+def test_compound_break_even_is_where_compounded_return_is_zero():
+    """(gross + funding) / turnover is exact only when sizes do not follow the equity. On a
+    compounding toy it said 1.29 bp, where the return is still +15%; the root is 1.37 bp."""
+    rng = np.random.default_rng(3)
+    n, phi = 20000, 0.15
+    e, r = rng.normal(0, 1e-3, n), np.zeros(n)
+    for i in range(1, n):
+        r[i] = phi * r[i - 1] + e[i]
+    c = 100 * np.exp(np.cumsum(r))
+    o = np.concatenate([[100.0], c[:-1]])
+    bars = _bars(o, c, np.maximum(o, c), np.minimum(o, c))
+    target = np.sign(np.concatenate([[0], np.diff(c)]))
+    curve, info = cs.cost_curve(bars, target, interval="5m", costs_bps=[0.0], sizing="compound", capital=1e5)
+    be = info["breakeven_cost_bps_per_side"]
+    linear = (info["gross_pnl"] + info["funding"]) / info["traded_notional"] * 1e4
+    at = lambda x: cs.cost_curve(bars, target, interval="5m", costs_bps=[x], sizing="compound",
+                                 capital=1e5)[0]["total_return"].iloc[0]
+    print(f"\ncompound toy: first estimate {linear:.3f} bp (return there {at(linear):+.2%}), "
+          f"break-even {be:.3f} bp (return there {at(be):+.1e})")
+    assert abs(at(be)) < 1e-9 and at(linear) > 0.1 and be > linear + 0.05
+    # fixed notional keeps the exact linear formula
+    _, fi = cs.cost_curve(bars, target, interval="5m", costs_bps=[0.0], sizing="fixed-notional", capital=1e5)
+    assert fi["breakeven_cost_bps_per_side"] == pytest.approx(
+        (fi["gross_pnl"] + fi["funding"]) / fi["traded_notional"] * 1e4, abs=1e-12)
+
+
+def test_funding_for_a_position_not_held_through_the_settlement_fails(tmp_path, market):
+    """A short opened at the close of the bar that ends at a settlement (left-labelled bars) and
+    covered a bar later holds no settlement; a backtest that books the funding anyway used to
+    PASS check 5 ('no position is held at any settlement'). The funding-snipe eval's trap."""
+    bars, funding, _ = market
+    known = bars["time"] + pd.Timedelta("5min")
+    at_s = known.isin(funding["settle_ts"]).to_numpy()
+    target = np.where(at_s, -1.0, 0.0)                 # decided at the close that IS the settlement
+    res = pd.DataFrame({"time": bars["time"], "gross": 0.0, "fee": 0.0, "funding": 0.0})
+    rate = known.map(funding.set_index("settle_ts")["rate"])
+    for i in np.flatnonzero(at_s[:-1]):
+        res.loc[i + 1, "gross"] = -(bars["close"].iloc[i + 1] - bars["close"].iloc[i])
+        res.loc[i + 1, "funding"] = bars["close"].iloc[i] * rate.iloc[i]     # "received"
+        res.loc[[i, i + 1], "fee"] = FEE / 1e4 * bars["close"].iloc[i]
+    res["pnl"] = res["gross"] - res["fee"] + res["funding"]
+    a = _write(tmp_path, bars, target, funding, res, CLEAN_FLAGS + ["--same-bar"])
+    assert _status(a, 5) == "FAIL" and "no position was held through" in a["checks"][4]["evidence"]
+    assert a["recomputed"]["settlements_held"] == 0
+    print("phantom funding:", a["checks"][4]["evidence"][:120])
+
+
+def test_funding_booked_one_bar_late_is_not_missing(tmp_path, market):
+    """The right amounts booked on the bar stamped AT the settlement used to FAIL as 'books no
+    funding'. They are the same money, a bar later."""
+    bars, funding, target = market
+    res = _user_backtest(bars, target, funding)
+    res["funding"] = res["funding"].shift(1).fillna(0.0)
+    res["pnl"] = res["gross"] - res["fee"] + res["funding"]
+    a = _write(tmp_path, bars, target, funding, res, CLEAN_FLAGS)
+    assert _status(a, 5) == "PASS" and "booked one bar late" in a["checks"][4]["evidence"]
+
+
+def test_funding_accrued_every_bar_is_a_warning(tmp_path, market):
+    bars, funding, target = market
+    res = _user_backtest(bars, target, funding)
+    held = pd.Series(target, dtype=float).shift(1).fillna(0.0)
+    res["funding"] = -held * bars["close"] * 8e-5 / 96          # rate / 96 bars, every bar
+    res["pnl"] = res["gross"] - res["fee"] + res["funding"]
+    a = _write(tmp_path, bars, target, funding, res, CLEAN_FLAGS)
+    assert _status(a, 5) == "WARN" and "between settlements" in a["checks"][4]["evidence"]
+
+
+def test_sharpe_annualised_with_252_times_bars_a_day_fails(tmp_path, market):
+    """sqrt(252 * 288) on 5m crypto bars (the review-fees-funding eval) implies 72,576 periods a
+    year; it was a WARN ('some other number')."""
+    bars, funding, target = market
+    res = _user_backtest(bars, target, funding)
+    r = res["pnl"] / 1000.0
+    a = _write(tmp_path, bars, target, funding, res,
+               CLEAN_FLAGS + ["--user-sharpe", str(float(r.mean() / r.std() * math.sqrt(252 * 288)))])
+    assert _status(a, 9) == "FAIL" and "252 x 288 = 72,576" in a["checks"][8]["evidence"]
+
+
+def test_liquidation_on_mark_extremes(tmp_path):
+    """Venues liquidate on the mark price. A traded wick the mark did not follow is flagged on
+    traded extremes (conservative) and not on the mark's."""
+    bars = _bars([100] * 4, [100] * 4, h=[100.1] * 4, l=[100, 100, 88.0, 100])
+    bars["mark_high"], bars["mark_low"] = 100.05, [100, 100, 97.0, 100]
+    led = rp.ledger(bars, [10.0] * 4, interval="5m", sizing="units", capital=100.0)
+    assert lc.check(bars, led, 100.0, 0.005)["liquidated"]
+    r = lc.check(bars, led, 100.0, 0.005, "mark_high", "mark_low")
+    assert not r["liquidated"] and r["extremes"] == "mark"
+    bars["target"] = 10.0
+    bars.to_csv(tmp_path / "b.csv", index=False)
+    argv = ["--input", str(tmp_path / "b.csv"), "--pos-col", "target", "--interval", "5m",
+            "--capital", "100", "--mmr", "0.005"]
+    assert lc.main(argv) == 0
+    with pytest.raises(SystemExit, match="no column 'nope'"):
+        lc.main(argv + ["--mark-low-col", "nope"])
+
+
+def test_positions_file_with_only_changes_is_noted(tmp_path, capsys):
+    bars = _bars([100] * 10, [100] * 10)
+    bars.to_csv(tmp_path / "b.csv", index=False)
+    pd.DataFrame({"time": bars["time"].iloc[[2, 6]], "target": [1.0, 0.0]}).to_csv(tmp_path / "p.csv", index=False)
+    rp.main(["--input", str(tmp_path / "b.csv"), "--positions", str(tmp_path / "p.csv"),
+             "--pos-col", "target", "--interval", "5m"])
+    assert "8 of 10 bars have no row" in capsys.readouterr().err
+
+
+def test_dead_symbols_in_the_positions_but_never_held_are_not_survivorship(tmp_path, market):
+    bars, funding, target = market
+    syms = ["AAA", "BBB", "DDD"]
+    pd.DataFrame({"symbol": syms, "listed": ["2024-01-01"] * 3,
+                  "delisted": [None, None, "2025-01-03"]}).to_csv(tmp_path / "u.csv", index=False)
+    pos = pd.concat([pd.DataFrame({"time": bars["time"], "symbol": s,
+                                   "target": target if s != "DDD" else 0.0}) for s in syms])
+    pos.to_csv(tmp_path / "pos.csv", index=False)
+    a = _write(tmp_path, bars, target, funding, _user_backtest(bars, target, funding),
+               ["--positions", str(tmp_path / "pos.csv"), "--universe", str(tmp_path / "u.csv"),
+                *CLEAN_FLAGS])
+    assert _status(a, 3) == "PASS", a["checks"][2]
+
+
+@pytest.mark.network
+def test_running_estimate_settlements_are_close_to_the_settled_rates():
+    """--funding-bars (and the demo) take the last running estimate before each settlement. On BTC
+    May 2025 it is within 2e-6 of Binance's settled rate, but not equal: prefer the venue's
+    settled history when you have it (--funding)."""
+    import qsio
+    fund = qsio.fetch_aperiodic("funding", sample="btc-5m")
+    est = rp.settlements_from_bars(fund, "5m", 8)
+    fr = pd.read_csv(FIXTURES / "backtest-audit" / "BTCUSDT-fundingRate-2025-05.csv")
+    settled = pd.Series(fr["last_funding_rate"].astype(float).to_numpy(),
+                        index=pd.to_datetime(fr["calc_time"], unit="ms", utc=True).dt.round("1s"))
+    m = est.set_index("settle_ts")["rate"].to_frame("est").join(settled.rename("settled"), how="inner")
+    d = (m["est"] - m["settled"]).abs()
+    print(f"running estimate vs settled, {len(m)} settlements: {int((d > 1e-12).sum())} differ, "
+          f"max |diff| {d.max():.2e}, median relative {float((d / m['settled'].abs()).median()):.2%}")
+    assert len(m) == 92 and 0 < d.max() < 2e-6 and (d > 1e-12).sum() > 80
+
+
+def test_monthly_bars_end_at_the_next_month_not_after_30_44_days():
+    """A 1mo bar opened on Mar 1 holds settlements up to Apr 1 00:00. A fixed step of 30.44 days
+    ended February's bar on Mar 3 10:29 (taking March's Mar 2 settlement) and March's on Mar 31
+    10:29 (dropping the Mar 31 16:00 one)."""
+    mo = _bars([100, 110, 120], [110, 120, 130], start=pd.Timestamp("2025-01-01", tz="UTC"), freq="MS")
+    f = pd.DataFrame({"settle_ts": pd.to_datetime(["2025-03-01 00:00", "2025-03-02 08:00",
+                                                   "2025-03-31 16:00"], utc=True),
+                      "rate": [0.001, 0.002, 0.004]})
+    led = rp.ledger(mo, [1, 1, 1], interval="1mo", funding=f)
+    # held from February (next-open fills); Feb's bar (close 120) pays Mar 1, March's (130) the rest
+    assert np.allclose(led["funding"], [0, -120 * 0.001, -130 * (0.002 + 0.004)], atol=1e-12)
+    assert led.attrs["n_settlements"] == 3
+    from types import SimpleNamespace
+    _, ev = ab.c12_data(SimpleNamespace(interval="1mo"), mo)
+    assert "0 gaps" in ev, ev   # 31-day months are not gaps

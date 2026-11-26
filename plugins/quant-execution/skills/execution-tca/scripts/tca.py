@@ -126,8 +126,14 @@ class Market:
 
     def __init__(self, quotes: pd.DataFrame | None = None, bars: pd.DataFrame | None = None,
                  interval: str | None = None, trades: pd.DataFrame | None = None):
-        self.trades = trades
+        self.trades = None
+        if trades is not None:          # market prints (_ts, _p, _q), sorted once for the windows
+            tr = trades.dropna(subset=["_ts", "_p", "_q"]).sort_values("_ts", kind="stable")
+            self._tr_t = pd.DatetimeIndex(pd.to_datetime(tr["_ts"], utc=True)).as_unit("ns").asi8
+            self._tr_p, self._tr_q = tr["_p"].to_numpy(dtype="float64"), tr["_q"].to_numpy(dtype="float64")
+            self.trades = tr
         self.bars = None
+        self.stale_ns = None            # bars: a mid older than one bar means the bar is missing
         if quotes is not None:
             q = quotes
             t = _col(q, ["ts_recv", "ts_event", "ts", "time", "exchange_timestamp"], "quote time")
@@ -145,47 +151,67 @@ class Market:
             if (np.diff(self.t) < 0).any():
                 raise SystemExit(f"quotes: '{t}' is not sorted ascending; sort the quotes by time "
                                  "(the as-of join needs it) and check why they were out of order")
-            self.kind = "quotes (mid at or before each time; the prevailing mid strictly before each fill)"
+            self.kind = (f"quotes ('{t}' clock; mid at or before each time; the prevailing mid "
+                         "strictly before each fill)")
         elif bars is not None:
             if interval is None:
                 raise SystemExit("bars need --interval (e.g. 1m, 5m)")
             bb = qsio.add_known_at(bars, interval)
             m = _col(bb, ["mid", "midprice", "close"], "mid or close")
-            self.t = pd.DatetimeIndex(parse_time(bb["known_at"])).asi8
-            self.mid = bb[m].to_numpy(dtype="float64")
-            if (np.diff(self.t) < 0).any():
+            known = pd.DatetimeIndex(parse_time(bb["known_at"])).asi8
+            if (np.diff(known) < 0).any():
                 raise SystemExit("bars: 'time' is not sorted ascending; sort the bars by time")
+            mid = bb[m].to_numpy(dtype="float64")
+            ok = np.isfinite(mid) & (mid > 0)
+            if not ok.all():
+                print(f"note: {int((~ok).sum())} bars have no usable {m}; the mid at those times is "
+                      "the last bar that has one", file=sys.stderr)
+            self.t, self.mid = known[ok], mid[ok]
+            if len(self.t) == 0:
+                raise SystemExit(f"bars: no usable '{m}' value")
+            self._bar_open = pd.DatetimeIndex(parse_time(bb["time"])).asi8
+            self._bar_known = known
             self.bars = bb
             self.interval = interval
+            self.stale_ns = int(pd.Timedelta(qsio.interval_timedelta(interval)).value)
             self.kind = f"bars ({m} known at bar close, {interval})"
         else:
             raise SystemExit("give market data: --quotes, or --input bars with --interval, "
                              "or --source aperiodic")
 
-    def mid_at(self, ts, strict: bool = False) -> np.ndarray:
+    def mid_at(self, ts, strict: bool = False, with_age: bool = False):
         """Last mid at or before each time; strict=True: strictly before (quotes only: a quote
-        stamped with a fill's own timestamp may already show that fill's impact)."""
+        stamped with a fill's own timestamp may already show that fill's impact). with_age: also
+        how old that mid is at each time, in nanoseconds."""
         q = pd.DatetimeIndex(pd.to_datetime(ts, utc=True)).as_unit("ns").asi8
         side = "left" if strict and self.bars is None else "right"
         i = np.searchsorted(self.t, q, side=side) - 1
-        return np.where(i >= 0, self.mid[np.clip(i, 0, None)], np.nan)
+        mid = np.where(i >= 0, self.mid[np.clip(i, 0, None)], np.nan)
+        if with_age:
+            return mid, np.where(i >= 0, q - self.t[np.clip(i, 0, None)], np.iinfo(np.int64).max)
+        return mid
 
     def interval_vwap(self, start, end, closed_end: bool = False) -> tuple[float, float, str]:
         """VWAP and market volume over [start, end) ([start, end] with closed_end, used when the
         window ends at the last fill, so that fill's own print is in it). Trades if given (exact),
-        else whole bars inside."""
+        else whole bars inside. Binary search on sorted times: linear in the window, not the tape."""
+        t0, t1 = pd.Timestamp(start).as_unit("ns").value, pd.Timestamp(end).as_unit("ns").value
         if self.trades is not None:
-            tr = self.trades
-            m = (tr["_ts"] >= start) & ((tr["_ts"] <= end) if closed_end else (tr["_ts"] < end))
-            v = tr.loc[m, "_q"].sum()
-            return (float((tr.loc[m, "_p"] * tr.loc[m, "_q"]).sum() / v) if v > 0 else np.nan,
-                    float(v), "trades in [arrival, end" + ("]" if closed_end else ")"))
+            lo = np.searchsorted(self._tr_t, t0, side="left")
+            hi = np.searchsorted(self._tr_t, t1, side="right" if closed_end else "left")
+            p, q = self._tr_p[lo:hi], self._tr_q[lo:hi]
+            v = float(q.sum())
+            return (float((p * q).sum() / v) if v > 0 else np.nan, v,
+                    "trades in [arrival, end" + ("]" if closed_end else ")"))
         if self.bars is not None and {"vwap", "volume"} <= set(self.bars.columns):
-            b = self.bars
-            m = (b["time"] >= start) & (b["known_at"] <= end)
-            v = b.loc[m, "volume"].sum()
-            return (float((b.loc[m, "vwap"] * b.loc[m, "volume"]).sum() / v) if v > 0 else np.nan,
-                    float(v), "whole bars inside [arrival, end)")
+            lo = np.searchsorted(self._bar_open, t0, side="left")
+            hi = np.searchsorted(self._bar_known, t1, side="right")
+            vw = self.bars["vwap"].to_numpy(dtype="float64")[lo:hi]
+            vol = self.bars["volume"].to_numpy(dtype="float64")[lo:hi]
+            use = np.isfinite(vw) & np.isfinite(vol)
+            v = float(vol[use].sum())
+            return (float((vw[use] * vol[use]).sum() / v) if v > 0 else np.nan, v,
+                    "whole bars inside [arrival, end)")
         return np.nan, np.nan, "none (give --trades or bars with vwap and volume)"
 
     def twap(self, start, end) -> float:
@@ -202,9 +228,14 @@ def shortfall(orders: pd.DataFrame, fills: pd.DataFrame, mkt: Market) -> pd.Data
     if orphan.any():
         print(f"note: {int(orphan.sum())} fills belong to no parent order and are ignored: order_id "
               f"{sorted(fills.loc[orphan, 'order_id'].unique())[:10]}", file=sys.stderr)
-    rows = []
+    # group once: a mask over every fill per order was O(orders x fills), 7 s for 2,000 orders
+    # and 200,000 fills
+    by_order = fills.groupby("order_id", sort=False).indices
+    empty = fills.iloc[:0]
+    rows, stale, beyond = [], [], []
     for o in orders.itertuples(index=False):
-        f = fills[fills.order_id == o.order_id]
+        idx = by_order.get(o.order_id)
+        f = fills.iloc[idx] if idx is not None else empty
         s, X = o.side, o.target_qty
         if "side" in f.columns and len(f) and (f["side"] != s).any():
             raise SystemExit(f"order {o.order_id}: fills on the other side of the parent order")
@@ -219,7 +250,13 @@ def shortfall(orders: pd.DataFrame, fills: pd.DataFrame, mkt: Market) -> pd.Data
                   "marked at the last fill (or arrival), which understates opportunity cost; give end_ts",
                   file=sys.stderr)
         end = o.end_ts if pd.notna(o.end_ts) else (f["ts"].max() if len(f) else o.arrival_ts)
-        Pd, Pa, Pe = (float(v) for v in mkt.mid_at([o.decision_ts, o.arrival_ts, end]))
+        mids, age = mkt.mid_at([o.decision_ts, o.arrival_ts, end], with_age=True)
+        Pd, Pa, Pe = (float(v) for v in mids)
+        if mkt.stale_ns is not None:
+            stale += [f"{o.order_id} {k}" for k, v, a in zip(("decision", "arrival", "end"), mids, age)
+                      if v == v and a >= mkt.stale_ns]
+        elif pd.Timestamp(end).as_unit("ns").value > mkt.t[-1]:
+            beyond.append(str(o.order_id))
         Q = float(f["qty"].sum())
         if Q > X * (1 + 1e-9):
             print(f"note: order {o.order_id} filled {Q} > target {X}; opportunity cost set by X - Q < 0",
@@ -229,7 +266,8 @@ def shortfall(orders: pd.DataFrame, fills: pd.DataFrame, mkt: Market) -> pd.Data
         r = {"order_id": o.order_id, "side": "buy" if s > 0 else "sell", "target_qty": X,
              "filled_qty": Q, "fill_rate": Q / X if X else np.nan,
              "avg_px": px_q / Q if Q else np.nan, "decision_mid": Pd, "arrival_mid": Pa,
-             "end_mid": Pe, "end_ts": str(end), "paper_notional": X * Pd}
+             "end_mid": Pe, "end_ts": str(end), "paper_notional": X * Pd,
+             "arrival_mid_age_s": float(age[1]) / 1e9 if age[1] < np.iinfo(np.int64).max else np.nan}
         r["delay"] = s * X * (Pa - Pd)
         r["execution"] = s * (px_q - Q * Pa)
         r["at_fill"] = s * (px_q - mid_q)
@@ -237,7 +275,11 @@ def shortfall(orders: pd.DataFrame, fills: pd.DataFrame, mkt: Market) -> pd.Data
         r["opportunity"] = s * (X - Q) * (Pe - Pa)
         r["fees"] = float(f["fee"].sum())
         r["total"] = r["delay"] + r["execution"] + r["opportunity"] + r["fees"]
-        for k in COMPONENTS + ["at_fill", "drift", "total"]:
+        # the same total split as Wagner and Glass / Kissell: delay on the filled quantity only,
+        # the unfilled part marked from the decision mid
+        r["delay_on_filled"] = s * Q * (Pa - Pd)
+        r["opportunity_from_decision"] = s * (X - Q) * (Pe - Pd)
+        for k in COMPONENTS + ["at_fill", "drift", "total", "delay_on_filled", "opportunity_from_decision"]:
             r[k] += 0.0                                   # -0.0 (a sell's zero) prints as 0.00
             r[f"{k}_bps"] = r[k] / r["paper_notional"] * 1e4
         vw, vol, how = mkt.interval_vwap(o.arrival_ts, end, closed_end=pd.isna(o.end_ts))
@@ -251,6 +293,18 @@ def shortfall(orders: pd.DataFrame, fills: pd.DataFrame, mkt: Market) -> pd.Data
         r["vs_close_bps"] = s * (r["avg_px"] - Pe) / Pe * 1e4 if Q else np.nan
         rows.append(r)
     out = pd.DataFrame(rows)
+    if stale:
+        print(f"note: {len(stale)} benchmark mids come from a bar that closed a whole bar or more "
+              f"before the time ({', '.join(stale[:6])}{' ...' if len(stale) > 6 else ''}): the bar "
+              "in between is missing from the data, so those benchmarks are stale", file=sys.stderr)
+    if beyond:
+        print(f"note: orders {beyond[:10]} end after the last quote in the data "
+              f"({pd.Timestamp(mkt.t[-1], tz='UTC'):%Y-%m-%d %H:%M:%S} UTC): their end mid, and so the "
+              "opportunity cost, is the last quote's; extend the quotes to cover end_ts", file=sys.stderr)
+    nomid = int(fills.loc[~orphan, "mid_fill"].isna().sum())
+    if nomid:
+        print(f"note: {nomid} fills have no mid strictly before them, so their at-fill / drift "
+              "split is n/a (the execution total is unaffected)", file=sys.stderr)
     if out[["decision_mid", "arrival_mid"]].isna().any().any():
         bad = out.loc[out[["decision_mid", "arrival_mid"]].isna().any(axis=1), "order_id"].tolist()
         raise SystemExit(f"no market mid at or before decision/arrival for orders {bad}; "
@@ -262,7 +316,9 @@ def aggregate(per: pd.DataFrame) -> dict:
     """Notional-weighted (the desk's cost) and, for contrast, the unweighted mean of bps."""
     def wavg(d):
         n = d["paper_notional"].sum()
-        return {k: float(d[k].sum() / n * 1e4) for k in COMPONENTS + ["at_fill", "drift", "total"]}
+        return {k: float(d[k].sum() / n * 1e4) for k in COMPONENTS + ["at_fill", "drift", "total",
+                                                                      "delay_on_filled",
+                                                                      "opportunity_from_decision"]}
     out = {"orders": int(len(per)), "paper_notional": float(per["paper_notional"].sum()),
            "notional_weighted_bps": wavg(per),
            "simple_mean_total_bps": float(per["total_bps"].mean()),
@@ -387,6 +443,13 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     if args.cmd == "pretrade":
+        if min(args.qty, args.adv, args.daily_vol) <= 0 or args.spread_bps < 0 or args.y < 0 \
+                or not 0 < args.delta <= 1:
+            raise SystemExit("pretrade: --qty, --adv and --daily-vol must be positive, --spread-bps "
+                             "and --y non-negative, and --delta in (0, 1]")
+        if args.daily_vol >= 1:
+            print(f"note: --daily-vol {args.daily_vol:g} is {args.daily_vol:.0%} a day: pass a "
+                  "decimal (0.03 for 3%)", file=sys.stderr)
         est = sqrt_law_bps(args.qty, args.adv, args.daily_vol, args.spread_bps, args.y, args.delta)
         part = args.qty / args.adv
         res = {"pretrade_bps": est, "q_over_adv": part, "y": args.y, "delta": args.delta,

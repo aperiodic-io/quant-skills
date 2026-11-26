@@ -32,9 +32,12 @@ Use your own data: pass `--input file.parquet` with columns `time` (bar open, UT
 left-labelled; `--time-col` for another name), `close` (`--price-col`), and one or more signal
 columns (`--signal name`, repeatable). If you have returns instead of prices, `--ret-col ret`
 must hold the return OVER each bar (close of the previous bar to the close of this one). For a
-panel, add `--asset-col asset` (cross-sectional rank IC per date). `--ret-col` wins over a `close`
-column in the same file. Missing bars are filled with NaN rows (the script says how many) so that
-"h bars ahead" is always h bars of time. Or try it on Aperiodic's free
+panel, add `--asset-col asset`: the IC is cross-sectional per date (rank and Pearson), averaged over
+dates with a HAC t-stat. `--ret-col` wins over a `close` column in the same file. On the default
+24/7 calendar, missing bars are filled with NaN rows (the script says how many) so that "h bars
+ahead" is always h bars of time; a missing (asset, date) row in a panel is a NaN too.
+`--calendar equity` (chosen automatically when a file of two weeks or more has no weekend bar)
+counts the file's own dates instead, so a Friday-to-Monday return is one bar. Or try it on Aperiodic's free
 sample (no key, no signup; this repository is published by Aperiodic):
 `--source aperiodic --sample btc-5m --dataset flow --signal volume_delta` (BTC-USDT perp,
 Binance, 5m, May 2025; the close is fetched from `ohlcv`).
@@ -90,6 +93,12 @@ Binance, 5m, May 2025; the close is fetched from `ohlcv`).
   why the script defaults to uniform.
 - **Heavy tails inflate even h = 1.** On the BTC sample the naive t at one bar is -3.77, the
   heteroskedasticity-robust t -2.18.
+- **A closed market is not a gap.** On business-day bars a 24/7 grid drops every Friday-to-Monday
+  return (99 of 499 one-day returns on 500 business days) and makes "5 bars" five calendar days.
+  The script reads a file with no weekend bar as `--calendar equity`; say which calendar was used.
+- **A panel row that is missing stretches a per-asset shift.** Shifting each asset's own rows by
+  h makes a 1-day return span 2 days wherever a date is missing. The script lays the panel out as
+  dates x assets first; with 30% of rows missing a planted rank IC stays at 0.667 (0.682 complete).
 - **Few independent windows at long horizons.** At h = 48 the BTC sample's HAC t is -2.69 but the
   non-overlapping t is -1.04 on 185 windows. Report both and do not lean on the long horizon.
 - **Full-sample normalisation leaks.** Z-scores, quantile edges or ranks computed over the whole
@@ -98,7 +107,9 @@ Binance, 5m, May 2025; the close is fetched from `ohlcv`).
 - **Pearson IC is moved by a few large bars in crypto.** Report the rank IC beside it.
 - **A negative break-even means the signal does not pay before costs** (BTC sample, sign of volume
   delta held one bar: -0.277 bp per side).
-- **The best horizon picked after looking** is a selection; its t-stat is biased upward.
+- **The best horizon picked after looking** is a selection; its t-stat is biased upward. The report
+  prints the Bonferroni bar for the horizons tried: |t| > 2.64 for 6 at 5%. The BTC sample's best,
+  h = 48 at -2.69, barely clears it, and its non-overlapping t is -1.04.
 
 ## How to report
 

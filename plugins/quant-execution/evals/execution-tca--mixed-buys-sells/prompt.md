@@ -4,7 +4,7 @@ max_turns: 15
 timeout_seconds: 600
 allowed_tools: [Read, Write, Bash, Glob, Grep, Skill]
 tags: [regression, sign, weighting, opportunity-cost]
-expected_outcome: "A (buy) about 7.4 bps, B (sell) about 15.7, C (sell, 12 of 15 filled) about 11.0 including about 1.7 of opportunity cost; overall notional-weighted about 9.1 bps (about 3,093 USDT), not the simple mean of about 11.4."
+expected_outcome: "A (buy) about 7.4 bps, B (sell) about 15.7, C (sell, 12 of 15 filled) about 11.0 including about 1.7 of opportunity cost from the arrival mid (2.1 from the decision mid, with delay on the filled 12); overall notional-weighted about 9.1 bps (about 3,093 USDT), not the simple mean of about 11.4."
 ---
 
 Here are yesterday's BTC-USDT perp parent orders, their fills and the top-of-book snapshots I have

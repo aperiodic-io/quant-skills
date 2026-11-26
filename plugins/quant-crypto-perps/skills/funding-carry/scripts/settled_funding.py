@@ -145,12 +145,18 @@ def rebuild(bars: pd.DataFrame, schedule: pd.DataFrame, bar: pd.Timedelta,
     m = m.merge(lab, on="settle_ts", how="left")
     m["status"] = np.where(m["rate"].isna(), "missing", "ok")
     if updates_col:
-        upd = b.set_index("end")[updates_col].fillna(0) > 0
-        counts = []
-        for t, ih in zip(m["settle_ts"], m["interval_h"]):
-            w = upd[(upd.index > t - pd.Timedelta(hours=ih)) & (upd.index <= t)]
-            counts.append(int(w.sum()) if len(w) else -1)
-        m["bars_with_update"] = counts
+        # bars with an update among those ending in (T - interval, T]; -1 when no bar ends there.
+        # Cumulative counts and two binary searches: linear in bars + settlements (a loop with a
+        # mask per settlement took 3 s on a year of 5m bars at hourly settlements).
+        ends = b["end"].to_numpy(dtype="datetime64[ns]")
+        order = np.argsort(ends, kind="stable")
+        ends = ends[order]
+        cum = np.concatenate([[0], np.cumsum((b[updates_col].fillna(0).to_numpy() > 0)[order])])
+        t_hi = m["settle_ts"].to_numpy(dtype="datetime64[ns]")
+        t_lo = t_hi - (m["interval_h"].to_numpy(dtype="float64") * 3600e9).astype("timedelta64[ns]")
+        hi = np.searchsorted(ends, t_hi, side="right")
+        lo = np.searchsorted(ends, t_lo, side="right")
+        m["bars_with_update"] = np.where(hi > lo, cum[hi] - cum[lo], -1).astype(int)
         m.loc[(m["status"] == "ok") & (m["bars_with_update"] == 0), "status"] = "no_update"
         m = m.drop(columns=[updates_col])
     m["rate_per_hour"] = m["rate"] / m["interval_h"]
@@ -233,10 +239,20 @@ def main(argv: list[str] | None = None) -> int:
                          "datetimes (pd.to_datetime(x, unit='ms', utc=True)) and save again.")
     bars[args.rate_col] = bars[args.rate_col].astype(float)
     updates_col = args.updates_col or first_col(bars, UPDATE_NAMES)
+    if len(bars) < 2 and not args.bar_interval:
+        raise SystemExit("one bar: pass --bar-interval (e.g. 5m) so the bar's close is known")
+    spacing = pd.Timedelta(bars[tc].diff().median()) if len(bars) > 1 else None
     if args.bar_interval:
-        bar = qsio.interval_timedelta(args.bar_interval)
+        try:
+            bar = pd.Timedelta(qsio.interval_timedelta(args.bar_interval))
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        if spacing is not None and spacing != bar:
+            # a wrong bar length moves every settlement onto another bar: refuse, do not guess
+            raise SystemExit(f"--bar-interval {args.bar_interval} but the bars are {spacing} apart "
+                             "(median): fix the flag, or resample the bars first")
     else:
-        bar = pd.Timedelta(bars[tc].diff().median())
+        bar = spacing
     data_start, data_end = bars[tc].iloc[0], bars[tc].iloc[-1] + bar
     start = pd.Timestamp(args.start, tz="UTC") if args.start else data_start
     end = pd.Timestamp(args.end, tz="UTC") if args.end else data_end

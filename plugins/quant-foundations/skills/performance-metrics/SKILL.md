@@ -49,16 +49,19 @@ it on Aperiodic's free sample (no key, no signup; this repository is published b
    user said "daily" but the timestamps say otherwise, the script stops; ask which is true.
 2. **Get the returns right.** Simple returns compound; pass `--log-returns` if the column is log.
    Dollar PnL is not a return: divide by the capital at risk first. Percent columns (5 = 5%) are
-   flagged; divide by 100.
+   flagged (a return over 100%, or annual volatility over 300%); divide by 100.
 3. **Add what the user knows.** `--rf 0.04` is an ANNUAL rate (converted to per period inside).
    `--benchmark-sr 1.0` is the annual Sharpe to beat for PSR and MinTRL.
 4. **Read the Sharpe with its interval.** The table gives the analytic 95% interval (Lo 2002 with
    the skew and raw-kurtosis terms of Opdyke 2007) and a stationary block-bootstrap interval. If
-   the Ljung-Box line says the returns are autocorrelated, quote the Lo-adjusted Sharpe and the
-   bootstrap interval, not sqrt(periods) scaling.
+   the Ljung-Box line says the returns are autocorrelated, quote the "Sharpe, Lo-adjusted" row
+   with the intervals on that row (Newey-West, Lo 2002's non-IID case, and the bootstrap scaled by
+   the same eta), not sqrt(periods) scaling. PSR and MinTRL then show Newey-West values too: quote
+   those.
 5. **CAGR only for a year or more.** Under a year the script prints "not annualised"; give the
    total return over the window instead. `--min-years` changes the cut-off; do not lower it to
-   get a number.
+   get a number. When the rows do not fill the dates (missing bars), CAGR and the time under
+   water take the years from the dates, and the CAGR note says so.
 6. **Tearsheet** (quantstats, the recommended library): add `--tearsheet tearsheet.html`. The call
    it makes, if you need it in your own code:
 
@@ -84,18 +87,20 @@ it on Aperiodic's free sample (no key, no signup; this repository is published b
   always pass the periods.
 - **A one-month CAGR is not a statistic.** The same BTC month annualises to a CAGR of 241%. The
   quantstats tearsheet prints it anyway; say so when you share one.
-- **CAGR in quantstats and empyrical counts observations** (years = n / periods), and so does the
-  script's. Wrong periods, or missing bars, give a wrong CAGR; the script warns when the
-  timestamps span a different time. Then take the years from the dates, or reindex to the full
-  calendar with 0 where the strategy was flat. NaN rows do not help quantstats 0.0.86 (its
-  `count()` skips them); empyrical 0.7.3 counts them (`len`).
+- **CAGR in quantstats and empyrical counts observations** (years = n / periods). Wrong periods,
+  or missing bars, give a wrong CAGR. The script takes the years from the dates when the rows do
+  not fill them, warns, and prints what quantstats' `cagr()` would give. In your own code, reindex
+  to the full calendar with 0 where the strategy was flat. NaN rows do not help quantstats 0.0.86
+  (its `count()` skips them); empyrical 0.7.3 counts them (`len`).
 - **empyrical's `risk_free` is per period.** Passing an annual 0.04 to daily returns gave a
   Sharpe of -37.2 instead of 1.09. quantstats' `rf` is annual.
 - **Sortino uses the downside deviation over all periods**, sqrt(mean(min(r - MAR, 0)^2)). The
   standard deviation of the losing days only gave 2.07 instead of 1.78 on the same series.
 - **sqrt-of-time assumes no autocorrelation.** Monthly returns with AR(1) rho = 0.2 scale to a
   year by Lo's eta(12) = 2.879, not sqrt(12) = 3.464: sqrt scaling overstates the annual Sharpe
-  by 20%. Smoothed, illiquid or mark-to-model returns are the usual case.
+  by 20%. Smoothed, illiquid or mark-to-model returns are the usual case. The interval needs the
+  same scaling and a standard error that sees the autocorrelation: on 600 AR(1) 0.5 returns,
+  the iid 95% interval covered the true Sharpe 75% of the time, the Newey-West one 90%.
 - **A month of data says little.** The BTC month's Sharpe of 3.48 has a 95% interval of
   [-3.24, 10.21]; PSR 0.845; MinTRL 81 days. Report the interval with the point.
 - **Kurtosis conventions.** scipy and pandas return excess kurtosis (normal = 0); PSR and DSR
@@ -134,3 +139,5 @@ it on Aperiodic's free sample (no key, no signup; this repository is published b
 - Bailey and López de Prado (2012), The Sharpe ratio efficient frontier (PSR, MinTRL):
   https://papers.ssrn.com/sol3/papers.cfm?abstract_id=1821643
 - Politis and Romano (1994), The stationary bootstrap: https://doi.org/10.1080/01621459.1994.10476870
+- Newey and West (1987), A simple, positive semi-definite, heteroskedasticity and
+  autocorrelation consistent covariance matrix: https://doi.org/10.2307/1913610

@@ -24,9 +24,9 @@ and says which line to fix.
 
 ## Data
 
-Inputs: the feature code (files or a folder; `.py` and `.ipynb`), and for the dynamic test the
-feature function plus a table it runs on, with a `time` column (bar OPEN, UTC) and whatever columns
-the function reads.
+Inputs: the feature code (files or a folder; `.py` and `.ipynb`; pandas and polars), and for the
+dynamic test the feature function plus a table it runs on, with a `time` column (bar OPEN, UTC) and
+whatever columns the function reads. A panel (one row per time and asset) needs `--key asset`.
 
 Use your own data: pass `--input file.parquet` with `time` and your columns, and
 `--feature features.py:make_features`. Or try it on Aperiodic's free sample (no key, no signup;
@@ -44,7 +44,7 @@ this repository is published by Aperiodic): `--source aperiodic --sample btc-5m 
    with `shift(-k)`) are fine only if they never enter the features.
 2. **Make the features a function**: `make_features(df) -> DataFrame`, one row per input row, same
    index (or `time` as the index), no `dropna` inside, deterministic (seed anything random), on
-   data sorted by time.
+   data sorted by time. A polars function gets a polars DataFrame with `--polars`.
 3. **Run the truncation test**:
    ```bash
    python3 scripts/truncation_test.py --feature features.py:make_features --input bars.parquet
@@ -52,7 +52,10 @@ this repository is published by Aperiodic): `--source aperiodic --sample btc-5m 
    Every column marked LEAK must be fixed; the "what it looks like" column says whether the whole
    history moved (a full-sample statistic) or only the last rows (a centred window, a negative
    shift, a backward fill). Leaks that need a gap to show (`bfill`) only appear at cuts landing on
-   a gap: on sparse data raise `--cuts 200`. Re-run until every column is `ok`.
+   a gap: on sparse data raise `--cuts 200`. Every column is compared, labels and strings too
+   (a `pd.qcut` category leaks like its codes). On a panel pass `--key asset`: cuts then fall
+   between timestamps, so a cross-sectional rank at one time is not read as a leak.
+   Re-run until every column is `ok`.
 4. **Normalise with the past only**: `z_t = (x_t - mean(x[t-w+1..t])) / std(x[t-w+1..t])` from
    `rolling(w)` or `expanding()`; fitted scalers, bins and PCA on the training window only.
 5. **Check the clock of each input**: a bar stamped t is known at `t + interval`; tables of another
@@ -71,13 +74,14 @@ this repository is published by Aperiodic): `--source aperiodic --sample btc-5m 
   changing. Use rolling or expanding statistics.
 - **Centred windows look like signal on pure noise.** On a random walk of 20,000 bars, close minus
   its centred 21-bar mean has a next-bar rank IC of -0.35; the trailing version has -0.00. Any
-  `center=True`, `np.convolve(..., mode="same")`, `scipy.signal.savgol_filter` or `filtfilt` does
-  the same. The static scan names these, not a centred filter you wrote yourself; the truncation
-  test catches both.
+  `center=True`, `np.convolve(..., mode="same")`, `scipy.signal.savgol_filter`, `filtfilt`,
+  `lowess` or the Hodrick-Prescott filter (`hpfilter`, two-sided) does the same. The static scan
+  names these, not a centred filter you wrote yourself; the truncation test catches both.
 - **`shift(-k)` belongs in labels only.** In a feature it is the next bar's value.
 - **`bfill` and `interpolate` fill a gap with the value after it.** Use `ffill`, or leave it missing.
 - **Same-bar execution**: `signal * ret` on the same row trades bar t's return with a signal
-  computed from bar t. Shift the position, or use the next bar's return.
+  computed from bar t. Shift the position, or use the next bar's return. The scan follows a
+  position lagged on an earlier line (`pos = signal.shift(1)`), so `pos * ret` there is not flagged.
 - **Bar labels**: a bar stamped 00:00 at 5m closes at 00:05. Using its close "at 00:00" is one bar
   of look-ahead, and joining an hourly bar on its stamp is up to an hour of it. Mixed sources are
   where it hides: bars you stamp at their close, merged on equal timestamps with bars stamped at
@@ -89,8 +93,8 @@ this repository is published by Aperiodic): `--source aperiodic --sample btc-5m 
   and overlapping labels leak across folds (López de Prado 2018, ch. 7): `overfitting-control`
   does purged, embargoed folds.
 - **A pass is not proof.** Truncation covers what the function computes from its input. It does not
-  see a leaky join made earlier, execution timing, a universe picked from today's listings, or a
-  parameter chosen on the test set.
+  see a leaky join made earlier (or inside the function, against a table it reads in full itself),
+  execution timing, a universe picked from today's listings, or a parameter chosen on the test set.
 - **Vendor fields**: some are already past-normalised (Aperiodic documents `flow_toxicity_score` as
   "past-normalized"); others are raw and need trailing normalisation. Read the field's definition.
 
@@ -115,6 +119,6 @@ this repository is published by Aperiodic): `--source aperiodic --sample btc-5m 
 ## Sources
 
 - López de Prado (2018), *Advances in Financial Machine Learning*, ch. 7 (leakage in
-  cross-validation): https://doi.org/10.1002/9781119482086
+  cross-validation). Wiley, ISBN 978-1-119-48208-6
 - pandas `rolling(center=...)`: https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.rolling.html;
   numpy `convolve(mode="same")`: https://numpy.org/doc/stable/reference/generated/numpy.convolve.html

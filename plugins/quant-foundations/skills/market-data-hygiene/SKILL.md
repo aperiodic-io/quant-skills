@@ -75,7 +75,8 @@ repository is published by Aperiodic): `--source aperiodic --sample btc-5m --dat
    table whose clock is `time` needs its `--*-interval` (or `--*-time time` if it is an event time). Set
    `--latency` to your real delay between seeing a value and acting on it; `--tolerance` drops
    stale matches. In code: `from asof_join import asof_join, known_at`. A value in force at an
-   instant T (a funding settlement, a fill) is the bar that ENDS at T, stamped T - interval.
+   instant T (a funding settlement, a fill) is the bar that ENDS at T, stamped T - interval. A
+   monthly bar (`1mo`) is known at the first instant of the next month, not a fixed step later.
 9. **Re-run `check_data.py` on the output** and keep both reports with the result.
 
 ## Gotchas
@@ -100,6 +101,10 @@ repository is published by Aperiodic): `--source aperiodic --sample btc-5m --dat
   zeros are real, and dropping them as missing overstates the carry. `check_data.py` counts them
   under `zero_vs_missing`: decide them with the venue's history, never by dropping or zero-filling
   silently.
+- **Numbers in a time column.** `pd.to_datetime` reads every number as nanoseconds, so Binance's
+  millisecond times land in January 1970, and 20250501 is a date, not an epoch. The scripts read
+  the unit from the magnitude and refuse a column that mixes units (Binance spot archives switched
+  from ms to us on 2025-01-01), holds 0 placeholders, or numbers too small to be times.
 - **Never dedupe trades on timestamp.** Distinct trades share a timestamp all the time; dedupe on
   `trade_id`.
 - **`side = "unknown"` is not noise to drop.** Keep those trades in volume, leave them out of
@@ -131,8 +136,8 @@ repository is published by Aperiodic): `--source aperiodic --sample btc-5m --dat
 
 ## Sources
 
-- López de Prado (2018), *Advances in Financial Machine Learning*, ch. 2 (bars):
-  https://doi.org/10.1002/9781119482086
+- López de Prado (2018), *Advances in Financial Machine Learning*, ch. 2 (bars). Wiley,
+  ISBN 978-1-119-48208-6
 - pandas `resample` and `merge_asof` defaults: https://pandas.pydata.org/docs/reference/api/pandas.DataFrame.resample.html,
   https://pandas.pydata.org/docs/reference/api/pandas.merge_asof.html
 - Binance public data archive: https://data.binance.vision; OKX instruments:

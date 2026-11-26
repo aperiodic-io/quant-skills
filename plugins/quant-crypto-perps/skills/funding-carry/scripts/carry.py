@@ -36,6 +36,22 @@ import settled_funding as sf  # noqa: E402
 
 HOURS_PER_YEAR = sf.HOURS_PER_YEAR
 PRICE_NAMES = ["notional_price", "markPrice", "mark_price", "oracle_price", "oraclePx", "mark"]
+# Venues settle at most hourly; rows closer than this are bars, not settlements (with slack for
+# timestamps rounded to the minute).
+MIN_GAP_H = 0.95
+
+
+def suspect_missing(settle_ts: pd.Series) -> list[pd.Timestamp]:
+    """Settlements whose gap to the previous one is a whole multiple (2x or more) of the equal
+    gaps on both sides, e.g. 4h, 8h, 4h: the signature of one missing settlement on a 4h
+    contract, which an inferred interval would read as one 8h settlement."""
+    g = settle_ts.diff().dt.total_seconds().div(3600).round().to_numpy()
+    out = []
+    for i in range(2, len(g) - 1):
+        p, x, n = g[i - 1], g[i], g[i + 1]
+        if p > 0 and p == n and x >= 2 * p and x % p == 0:
+            out.append(settle_ts.iloc[i])
+    return out
 
 
 def load_settlements(path: str, venue: str, start: str | None = None,
@@ -53,6 +69,20 @@ def load_settlements(path: str, venue: str, start: str | None = None,
         raise SystemExit(f"{path} has '{ucol}': these are running-estimate bars, not settlements. "
                          "Rebuild the settled rates first: settled_funding.py --input "
                          f"{path} --out settled.csv, then pass settled.csv here.")
+    ncol = sf.first_col(raw, ["next_funding_ts", "next_funding_timestamp", "nextFundingTime"])
+    if ncol:
+        raise SystemExit(f"{path} has '{ncol}': these are running-estimate updates (one row per "
+                         "change of the current period's rate), not settlements. Use the venue's "
+                         "settled history, or take the last update before each settlement.")
+    if (tcol, rcol) == ("time", "funding_rate"):
+        # the canonical running-estimate bar schema (Aperiodic's `funding`): an hourly bar file
+        # without its update column would otherwise pass as hourly settlements (NVDA July 2026:
+        # -27.3% a year instead of -3.1%)
+        raise SystemExit(f"{path} has the running-estimate bar schema (time = bar open, "
+                         "funding_rate = the venue's estimate), not settlements. Rebuild the "
+                         f"settled rates first: settled_funding.py --input {path} --out settled.csv. "
+                         "If these rows really are settled rates, rename the columns to settle_ts "
+                         "and rate.")
     if rcol in ("fundingRate", "realizedRate") and "realizedRate" in raw.columns:
         notes.append(f"rate from column '{rcol}' (OKX: realizedRate is what was charged, "
                      "fundingRate the forecast)")
@@ -69,7 +99,7 @@ def load_settlements(path: str, venue: str, start: str | None = None,
     if df["settle_ts"].duplicated().any():
         raise SystemExit(f"{path}: duplicated settlement times; de-duplicate deliberately first")
     min_gap_h = df["settle_ts"].diff().dt.total_seconds().div(3600).min()
-    if min_gap_h < 0.5:
+    if min_gap_h < MIN_GAP_H:
         raise SystemExit(f"{path}: rows {min_gap_h * 60:.0f} minutes apart, but venues settle at most "
                          "hourly: this looks like a bar series of running estimates. Rebuild the "
                          "settlements with settled_funding.py first.")
@@ -85,6 +115,12 @@ def load_settlements(path: str, venue: str, start: str | None = None,
                      f"previous one (h: count) {{{', '.join(f'{k:g}: {v}' for k, v in counts.items())}}}"
                      f", capped at {default_h:g}h ({venue}'s longest): a longer gap is a missing "
                      "settlement")
+        sus = suspect_missing(df["settle_ts"])
+        if len(sus):
+            notes.append(f"{len(sus)} gaps are a whole multiple of the equal gaps on both sides "
+                         f"(first ending {sus[0]:%Y-%m-%d %H:%M}): possibly missing settlements "
+                         "that an inferred interval hides (a 4h contract missing one reads as 8h). "
+                         "Check them against the venue's history")
     if df["rate"].isna().any():
         notes.append(f"{int(df['rate'].isna().sum())} rows have no rate and are dropped")
         df = df.dropna(subset=["rate"])
@@ -132,7 +168,10 @@ def ledger(df: pd.DataFrame, side: str, notional: float | None = None,
         "naive_x3x365_apr": -s * mean_rate * 3 * 365,
     }
     if "rate_type" in out.columns:
-        res["special_rate_rows"] = int((out["rate_type"].str.lower() != "regular").sum())
+        rt = out["rate_type"].astype(str).str.strip().str.lower()
+        special = ~rt.isin(["regular", "nan", "none", ""])
+        res["special_rate_rows"] = int(special.sum())
+        res["side_return_ex_special"] = float(out.loc[~special, "side_rate"].sum())
     return out, res
 
 
@@ -170,9 +209,13 @@ def basis_trade(qty: float, spot_entry: float, spot_exit: float, perp_entry: flo
     financing = spot_financing_apr * spot_entry * qty * days / 365.0
     total = funding_received + basis_pnl - fees - financing
     legs = qty * (spot_exit - spot_entry) - qty * (perp_exit - perp_entry) + funding_received - fees - financing
+    ret = total / (qty * spot_entry)
     return {"funding": funding_received, "basis_change": basis_pnl, "fees": -fees,
             "spot_financing": -financing, "total": total, "check_leg_by_leg": legs,
-            "basis_entry": basis_in, "basis_exit": basis_out}
+            "basis_entry": basis_in, "basis_exit": basis_out, "days": days,
+            # on the spot leg's cost only: the perp margin is extra capital this does not count
+            "return_on_spot_notional": ret,
+            "apr_simple_on_spot_notional": ret * 365.0 / days if days > 0 else None}
 
 
 def _fmt_money(x: float | None) -> str:
@@ -209,6 +252,10 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--funding-input", help="settled history over the holding period (short side, "
                                            "notional = qty x mark/oracle column, else qty x perp entry)")
     bt.add_argument("--venue", choices=sorted(sf.DEFAULT_INTERVAL_H), default="binance")
+    bt.add_argument("--start", default=None,
+                    help="with --funding-input: first settlement held (UTC, inclusive)")
+    bt.add_argument("--end", default=None,
+                    help="with --funding-input: settlements before this time (UTC, exclusive)")
     bt.add_argument("--fee-bps", type=float, default=0.0, help="per fill, applied to all four fills")
     bt.add_argument("--spot-financing-apr", type=float, default=0.0,
                     help="cost of funding the spot leg (decimal a year)")
@@ -231,13 +278,25 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "basis-trade":
+        if args.qty <= 0 or min(args.spot_entry, args.perp_entry, args.spot_exit, args.perp_exit) <= 0:
+            raise SystemExit("--qty and the four prices must be positive")
         if args.funding_input:
-            df, notes = load_settlements(args.funding_input, args.venue)
+            df, notes = load_settlements(args.funding_input, args.venue, args.start, args.end)
+            if df.empty:
+                raise SystemExit("no settlements in the holding period; check --start/--end")
+            if not (args.start or args.end):
+                notes.append(f"funding from every settlement in {args.funding_input} "
+                             f"({df['settle_ts'].iloc[0]:%Y-%m-%d %H:%M} to "
+                             f"{df['settle_ts'].iloc[-1]:%Y-%m-%d %H:%M} UTC): pass --start/--end "
+                             "if the trade was held for less")
             if "notional_price" not in df.columns:
                 df["notional_price"] = args.perp_entry
                 notes.append("no mark/oracle column: funding notional = qty x perp entry price")
             _, res = ledger(df, "short", qty=args.qty)
             funding = res["payment_total"]
+            if funding is None:
+                raise SystemExit("the mark/oracle price is missing on some settlements; fill it "
+                                 "or drop the column to value funding at the perp entry price")
             days = args.days if args.days is not None else res["hours_covered"] / 24
         else:
             funding, notes = args.funding_received, []
@@ -255,6 +314,10 @@ def main(argv: list[str] | None = None) -> int:
         print("| part | P&L |\n|---|---|")
         for k in ("funding", "basis_change", "fees", "spot_financing", "total"):
             print(f"| {k.replace('_', ' ')} | {_fmt_money(r[k])} |")
+        if r["apr_simple_on_spot_notional"] is not None:
+            print(f"\nOn the spot leg's cost ({_fmt_money(args.qty * args.spot_entry)}): "
+                  f"{r['return_on_spot_notional']:.4%}, {r['apr_simple_on_spot_notional']:.2%} a year "
+                  "simple. The perp margin is extra capital, not in this base.")
         print(f"\nLeg-by-leg check: {_fmt_money(r['check_leg_by_leg'])}. Not counted: borrow or "
               "transfer costs, margin on the short perp and its liquidation risk in a squeeze.")
         if args.json:
@@ -311,7 +374,8 @@ def main(argv: list[str] | None = None) -> int:
               "assumes 8-hour settlements.")
     if res.get("special_rate_rows"):
         print(f"- {res['special_rate_rows']} rows are not 'Regular' (Binance 'Special' = dividend "
-              "adjustment on stock perps): report them separately from carry.")
+              "adjustment on stock perps): report them separately from carry. Without them the "
+              f"{args.side} earned {res['side_return_ex_special']:.4%} of notional.")
     if args.out:
         led.to_csv(args.out, index=False)
         print(f"\nWrote the ledger to {args.out}")

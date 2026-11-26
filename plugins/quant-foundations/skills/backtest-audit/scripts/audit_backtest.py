@@ -141,7 +141,7 @@ def c2_lookahead(args):
                  "centred windows, shift(-k)); run lookahead-audit on the signal code"
 
 
-def c3_universe(args, pos_symbols, start, end):
+def c3_universe(args, pos_symbols, start, end, considered=None):
     if not args.universe:
         if len(pos_symbols) <= 1:
             return WARN, "one instrument, chosen by the researcher: say why; survivorship cannot " \
@@ -156,18 +156,19 @@ def c3_universe(args, pos_symbols, start, end):
     eligible = u[(u["listed"] <= start) & (u["delisted"].isna() | (u["delisted"] > start))]
     died = eligible[eligible["delisted"].notna() & (eligible["delisted"] <= end)]
     traded_dead = set(died["symbol"]) & set(pos_symbols)
+    seen_dead = set(died["symbol"]) & set(considered or pos_symbols)  # in the file, held or not
     unknown = set(pos_symbols) - set(u["symbol"])
-    if len(died) and not traded_dead:
+    if len(died) and not seen_dead:
         return FAIL, (f"survivorship: {len(died)} of {len(eligible)} symbols eligible at the start "
                       f"were delisted before the end ({', '.join(sorted(died['symbol'])[:5])}) and the "
-                      "backtest never holds any of them")
+                      "backtest never holds any of them" + (", nor has a row for them" if considered else ""))
     if unknown:
         return WARN, f"symbols traded but not in the universe file: {sorted(unknown)[:5]}"
     return PASS, f"{len(eligible)} symbols eligible at the start, {len(died)} delisted during the " \
-                 f"test, {len(traded_dead)} of those held"
+                 f"test, {len(seen_dead)} of those in the positions, {len(traded_dead)} held"
 
 
-def c4_costs(args, led, user, s, cap):
+def c4_costs(args, led, user, be, cap):
     traded = ours(led, "traded_notional", args, cap)
     fills = int((traded > 0).sum())
     assumed = (f"recomputed with fee {args.fee_bps:g} bp, half spread "
@@ -193,7 +194,7 @@ def c4_costs(args, led, user, s, cap):
                          "slippage; " + assumed
     if args.fee_bps <= 0 and args.half_spread_bps <= 0 and not args.spread_col and args.slippage_bps <= 0:
         return WARN, ("no cost schedule given: the recomputation is gross; read the break-even "
-                      f"cost instead ({rp.fmt(s['breakeven_cost_bps_per_side'])} bp per side)")
+                      f"cost instead ({rp.fmt(be)} bp per side)")
     return PASS, assumed + "; impact for size is in check 7"
 
 
@@ -203,34 +204,67 @@ def c5_funding(args, led, user, funding, cap):
         if args.instrument == "spot" and shorts:
             return WARN, "spot shorts need a borrow; borrow cost is not modelled"
         return PASS, f"{args.instrument}: no perpetual funding"
-    held = led["settlement"] & (led["position"] != 0)
+    held = (led["settlement"] & (led["position"] != 0)).to_numpy()
     n_held = int(held.sum())
     if funding is None:
         if user is not None and "funding" in user and user["funding"].abs().sum() > 0:
             return WARN, "the backtest books funding but no settled series was given to verify it"
-        end = pd.to_datetime(led["time"], utc=True) + qsio.interval_timedelta(args.interval)
+        end = qsio.bar_close(led["time"], args.interval)
         at8 = (end.dt.hour % 8 == 0) & (end.dt.minute == 0) & (led["position"] != 0)
         if not at8.any():
             return WARN, "no funding series given; no position is held at 00, 08 or 16 UTC"
         return FAIL, (f"perp held across {int(at8.sum())} standard settlement times (00, 08, 16 UTC) "
                       "but no funding series was given (--funding or --funding-bars): funding is "
                       "missing from the PnL")
-    if n_held == 0:
-        return PASS, "no position is held at any settlement"
-    o = ours(led, "funding", args, cap)[held.values]
+    o_all = ours(led, "funding", args, cap)
     tot = float(led["funding"].sum())
     ev = f"{n_held} settlements held, recomputed funding {tot:.6g} (on the backtest's own fill timing)"
+    if user is not None and "funding" in user:
+        # Where does the backtest book funding? On the bar that ends at a held settlement (as
+        # here), on the bar after it (stamped AT the settlement: one bar late, same money), or on a
+        # bar where no position is held through any settlement: money that was never paid.
+        u_all = user["funding"].to_numpy(float)
+        booked = np.abs(u_all) > 1e-9 * max(np.abs(u_all).max(), np.abs(o_all).max(), 1e-300)
+        late = np.zeros(len(held), bool)
+        late[1:] = held[:-1] & ~held[1:]
+        phantom = booked & ~held & ~late
+        settle = led["settlement"].to_numpy()
+        near = settle.copy()
+        near[1:] |= settle[:-1]                                # the bar ending or starting at one
+        total_booked = float(np.abs(u_all[booked]).sum())
+        ph_near = float(np.abs(u_all[phantom & near]).sum())
+        ph_far = float(np.abs(u_all[phantom & ~near]).sum())
+        if ph_near > 0.2 * total_booked:
+            return FAIL, (f"the backtest books funding ({float(u_all[phantom & near].sum()):+.4%} of capital) "
+                          f"at {int((phantom & near).sum())} settlements no position was held through: "
+                          "a position opened at the settlement instant (at the close of the bar that "
+                          "ends there, on left-labelled bars) does not receive it, and one closed "
+                          "before it does not pay it. " + ev)
+        if ph_far > 0.2 * total_booked:
+            return WARN, (f"the backtest books funding on {int((phantom & ~near).sum())} bars between "
+                          "settlements (accrued per bar?); funding is paid only by the position held "
+                          "at each settlement. " + ev)
+    if n_held == 0:
+        return PASS, "no position is held at any settlement" + \
+            ("" if user is None or "funding" not in user else ", and the backtest books none")
+    o = o_all[held]
     if user is None:
         return PASS, ev + " (backtest output not given, so not compared)"
     if "funding" not in user:
         un = user["net"].to_numpy(float)
         with_f = ours(led, "net_pnl", args, cap)
-        no_f = with_f - ours(led, "funding", args, cap)
+        no_f = with_f - o_all
         if abs(tot) > 0 and _rms(un - no_f) < 0.5 * _rms(un - with_f):
             return FAIL, "the backtest's PnL matches the recomputation WITHOUT funding: funding " \
                          "is missing. " + ev
         return WARN, "no funding column in the backtest output; totals compared only. " + ev
-    u = user["funding"].to_numpy(float)[held.values]
+    # each held settlement's booking: on its own bar, else on the bar after it (one bar late)
+    nxt = np.concatenate([u_all[1:], [0.0]])
+    use_late = held & ~booked & np.concatenate([late[1:], [False]]) & (np.abs(nxt) > 0)
+    u = np.where(use_late, nxt, u_all)[held]
+    n_late = int(use_late.sum())
+    if n_late:
+        ev += f"; {n_late} booked one bar late, on the bar stamped at the settlement"
     if np.abs(o).sum() == 0:
         return (PASS if np.abs(u).sum() == 0 else WARN), \
             ev + "; every held settlement had a zero rate" + ("" if np.abs(u).sum() == 0 else
@@ -238,7 +272,7 @@ def c5_funding(args, led, user, funding, cap):
     if np.abs(u).sum() == 0:
         return FAIL, f"the backtest books no funding although positions are held at {n_held} " \
                      "settlements. " + ev
-    q = led["position"].to_numpy(float)[held.values]
+    q = led["position"].to_numpy(float)[held]
     big = np.abs(o) > 1e-12 * max(np.abs(o).max(), 1e-300)
     tol = 0.02 * np.abs(o) + 1e-15
 
@@ -266,19 +300,23 @@ def c6_liquidation(args, bars, led):
         return WARN, "no --capital: leverage and liquidation not checked", None
     if args.inverse:
         return WARN, "inverse contract: liquidation check covers linear contracts only", None
-    r = lc.check(bars, led, cap, args.mmr)
+    hi, lo = args.mark_high_col or "high", args.mark_low_col or "low"
+    r = lc.check(bars, led, cap, args.mmr, hi, lo)
     if r["liquidated"] and r["equity_exhausted"]:
         return FAIL, (f"the account's equity is used up by {r['first_bar']} (losses and costs), yet the "
                       f"backtest keeps trading: {rp.fmt(r['pnl_after_reported'])} of PnL after it"), r
     if r["liquidated"]:
         how = "the close also crossed" if r["close_crossed"] else \
             "the close never crossed it, the bar's " + ("low" if r["position"] > 0 else "high") + " did"
+        mark = "" if r["extremes"] == "mark" else \
+            "; tested on traded prices: venues liquidate on the mark, so check the mark's extreme too"
         return FAIL, (f"liquidated at {r['first_bar']}: liquidation price {rp.fmt(r['liquidation_price'])}, "
                       f"bar extreme {rp.fmt(r['extreme'])}, close {rp.fmt(r['close'])} ({how}); "
-                      f"{rp.fmt(r['pnl_after_reported'])} of PnL accrues after it (mmr {args.mmr:g})"), r
+                      f"{rp.fmt(r['pnl_after_reported'])} of PnL accrues after it (mmr {args.mmr:g}){mark}"), r
     note = "" if args.mmr > 0 else "; mmr 0 finds only wipe-outs: pass --mmr for your tier"
+    what = "mark high/low" if r["extremes"] == "mark" else "traded high/low"
     return PASS, (f"max leverage {rp.fmt(r['max_leverage'])}x, closest approach to the liquidation "
-                  f"price {r['min_distance_to_liquidation']:.2%} (bar high/low){note}"), r
+                  f"price {r['min_distance_to_liquidation']:.2%} ({what}){note}"), r
 
 
 def c7_capacity(args, bars, led):
@@ -351,9 +389,15 @@ def c9_metrics(args, s, user, led, cap):
     ev = f"reported Sharpe {args.user_sharpe:g} implies {rp.fmt(implied, 0)} periods a year; " + ev
     if not math.isnan(implied) and abs(implied / ppy - 1) < 0.05:
         return PASS, ev
-    for wrong in (252, 365, 52, 12):
+    per_day = 86400 / pd.Timedelta(qsio.interval_timedelta(args.interval)).total_seconds()
+    wrongs = [(252, "252"), (365, "365"), (360, "360"), (52, "52"), (12, "12")]
+    if per_day > 1:  # a trading-day year of intraday bars: sqrt(252 * 288) on 5m crypto bars
+        wrongs += [(252 * per_day, f"252 x {per_day:g}"), (360 * per_day, f"360 x {per_day:g}"),
+                   (252 * per_day * 6.5 / 24, f"252 x {per_day * 6.5 / 24:g} (6.5-hour days)")]
+    for wrong, name in wrongs:
         if not math.isnan(implied) and abs(implied / wrong - 1) < 0.05 and abs(ppy / wrong - 1) > 0.05:
-            return FAIL, f"the reported Sharpe was annualised with {wrong} periods a year, not {ppy:,.0f}; " + ev
+            return FAIL, (f"the reported Sharpe was annualised with {name} = {wrong:,.0f} periods a year, "
+                          f"not {ppy:,.0f}; ") + ev
     return WARN, ev
 
 
@@ -384,10 +428,15 @@ def c11_oos(args, led):
 
 def c12_data(args, bars):
     t = pd.to_datetime(bars["time"], utc=True)
-    step = pd.Timedelta(qsio.interval_timedelta(args.interval))
-    d = t.diff().dropna()
-    gaps = int((d > step).sum())
-    missing = int(((d[d > step] / step) - 1).sum()) if gaps else 0
+    if args.interval == "1mo":  # months differ in length: count calendar months between bars
+        d = (t.dt.year * 12 + t.dt.month).diff().dropna()
+        gaps = int((d > 1).sum())
+        missing = int((d[d > 1] - 1).sum())
+    else:
+        step = pd.Timedelta(qsio.interval_timedelta(args.interval))
+        d = t.diff().dropna()
+        gaps = int((d > step).sum())
+        missing = int(((d[d > step] / step) - 1).sum()) if gaps else 0
     o, h, l, c = (bars[k] for k in ("open", "high", "low", "close"))
     nan = bars[["open", "high", "low", "close"]].isna().any(axis=1)
     bad = int(((l > o) | (l > c) | (h < o) | (h < c) | (l <= 0) | nan).sum())
@@ -415,6 +464,7 @@ def audit(args, bars, target, funding, hs, prov, user=None) -> dict:
                         inverse=args.inverse, contract_value=args.contract_value)
     delayed_sharpe = rp.summarize(delayed, args.capital)["sharpe_gross"]
     pos_symbols = rp.traded_symbols(args)
+    considered = rp.traded_symbols(args, held=False) if args.positions else None
     t = pd.to_datetime(bars["time"], utc=True)
     cap = args.capital or rp._peak_notional(V["next-open"]["ledger"])
     U = normalise_user(user, args, cap)
@@ -422,8 +472,12 @@ def audit(args, bars, target, funding, hs, prov, user=None) -> dict:
     matched = c1[2] or "next-open"
     mled = V[matched]["ledger"]
     c6 = c6_liquidation(args, bars, led)
-    checks = [c1[:2], c2_lookahead(args), c3_universe(args, pos_symbols, t.iloc[0], t.iloc[-1]),
-              c4_costs(args, mled, U, s, cap), c5_funding(args, mled, U, funding, cap), c6[:2],
+    curve, info = cs.cost_curve(bars, target, interval=args.interval, costs_bps=args.costs,
+                                sizing=args.sizing, capital=args.capital, funding=funding,
+                                execution=main_ex, inverse=args.inverse,
+                                contract_value=args.contract_value)
+    checks = [c1[:2], c2_lookahead(args), c3_universe(args, pos_symbols, t.iloc[0], t.iloc[-1], considered),
+              c4_costs(args, mled, U, info["breakeven_cost_bps_per_side"], cap), c5_funding(args, mled, U, funding, cap), c6[:2],
               c7_capacity(args, bars, led), c8_accounting(args, V, U, matched, cap),
               c9_metrics(args, s, U, led, cap), c10_selection(args), c11_oos(args, led),
               c12_data(args, bars)]
@@ -432,10 +486,6 @@ def audit(args, bars, target, funding, hs, prov, user=None) -> dict:
     n_fail = sum(r["status"] == FAIL for r in rows)
     n_warn = sum(r["status"] == WARN for r in rows)
     verdict = "invalid" if n_fail else ("valid with caveats" if n_warn else "valid as stated")
-    curve, info = cs.cost_curve(bars, target, interval=args.interval, costs_bps=args.costs,
-                                sizing=args.sizing, capital=args.capital, funding=funding,
-                                execution=main_ex, inverse=args.inverse,
-                                contract_value=args.contract_value)
     naive = V["signal-open"]["summary"]
     return dict(data=prov, verdict=verdict, fails=n_fail, warns=n_warn, checks=rows,
                 recomputed=s, cost_curve=curve.to_dict("records"), breakeven=info,
@@ -507,6 +557,9 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--funding-col", default="funding", help="signed: + received, - paid")
     g.add_argument("--instrument", choices=["perp", "spot", "dated"], default="perp")
     g.add_argument("--mmr", type=float, default=0.0, help="maintenance margin rate (decimal)")
+    g.add_argument("--mark-high-col", help="bars' column with the MARK price high (venues liquidate "
+                                           "on the mark; default: the traded high, conservative)")
+    g.add_argument("--mark-low-col", help="bars' column with the MARK price low (default: traded low)")
     g.add_argument("--lot", type=float, help="lot size (qty step)")
     g.add_argument("--min-notional", type=float, help="venue minimum order notional")
     g.add_argument("--max-participation", type=float, default=0.01,

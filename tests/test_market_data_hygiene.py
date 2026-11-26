@@ -395,3 +395,28 @@ def test_resample_calendar_months_vwap_and_bad_grids():
         rb.resample_bars(pd.concat([h, h.iloc[:1]]), "1h", "1d")
     with pytest.raises(ValueError, match="unknown interval"):
         rb.resample_bars(h, "1h", "2h")
+
+
+def test_time_columns_that_parsed_silently_wrong_or_crashed(tmp_path):
+    """An unparseable time with --interval crashed (NaN to int); 20250501 was read as seconds in
+    1970 (the weekend gap went unseen); a column mixing ms and us parsed half of it into 1970."""
+    bad = clean_bars(n=3).astype({"time": str})
+    bad.loc[1, "time"] = "notatime"
+    r = rows(cd.check(bad, kind="bars", interval="5m"))
+    assert r["timezone"]["status"] == "fail" and "'notatime'" in r["timezone"]["detail"]
+    ymd = pd.DataFrame({"time": [20250501, 20250502, 20250505], "open": 1.0, "high": 1.0, "low": 1.0,
+                        "close": 1.0, "volume": 1.0})
+    r = rows(cd.check(ymd, kind="bars", interval="1d"))
+    assert "calendar integers" in r["timezone"]["detail"] and r["gaps"]["count"] == 2
+    mixed = ymd.assign(time=[1735603200000, 1735689600000000, 1735776000000000])
+    r = rows(cd.check(mixed, kind="bars", interval="1d"))
+    assert r["timezone"]["status"] == "fail" and "2025-01-01" in r["timezone"]["detail"]
+
+
+def test_monthly_bars_are_joined_from_the_next_month_on():
+    """known_at(1mo) was time + 30.44 days: January's bar was 'known' on Jan 31 10:29."""
+    months = pd.DataFrame({"time": pd.to_datetime(["2024-12-01", "2025-01-01"], utc=True), "x": [1.0, 2.0]})
+    left = pd.DataFrame({"ts_event": pd.to_datetime(["2025-01-31 12:00", "2025-02-01 00:00"], utc=True)})
+    j = aj.asof_join(left, months, left_known=aj.known_at(left), right_known=aj.known_at(months, "1mo"))
+    assert j["x"].tolist() == [1.0, 2.0]
+    assert j["right_known_at"].iloc[1] == pd.Timestamp("2025-02-01", tz="UTC")

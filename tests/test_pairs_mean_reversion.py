@@ -30,7 +30,7 @@ def test_adf_critical_values_on_residuals_double_false_positives():
         x = np.cumsum(rng.normal(size=500))
         y = np.cumsum(rng.normal(size=500))
         rej_naive += ct.naive_adf_on_residuals(y, x, maxlag=1, autolag=None)["t"] < -2.867
-        rej_eg += ct.engle_granger(y, x, maxlag=1, autolag=None)["p"] < 0.05
+        rej_eg += ct.eg_rejects(ct.engle_granger(y, x, maxlag=1, autolag=None), 0.05)
     print("EG 5% critical value", round(cv[1], 2), "ADF 5% critical value", round(adf_cv, 2),
           "| false positives: ADF critical values",
           rej_naive / 1000, "MacKinnon", rej_eg / 1000)
@@ -63,14 +63,99 @@ def test_ar1_half_life_bias_and_kendall_correction():
 
 
 def test_argument_order_changes_the_answer():
+    """A truly cointegrated pair (noise in y) that only one EG direction finds. It used to be
+    called "fragile" (trust the larger p-value, 0.34); Pz, the same both ways, settles it."""
     rng = np.random.default_rng(5)
     x = np.cumsum(rng.normal(size=500))
     y = 0.5 * x + rng.normal(size=500) * 3
     r = ct.pair_report(y, x, 0.05, None, "aic")
+    rev = ct.pair_report(x, y, 0.05, None, "aic")["phillips_ouliaris_pz"]
     print("noisy cointegrated pair: p(y on x)", round(r["eg_a_on_b"]["p"], 4),
-          "p(x on y)", round(r["eg_b_on_a"]["p"], 2), "->", r["verdict"])
+          "p(x on y)", round(r["eg_b_on_a"]["p"], 2), "Pz p", round(r["phillips_ouliaris_pz"]["p"], 4),
+          "->", r["verdict"])
     assert r["eg_a_on_b"]["p"] < 1e-3 and round(r["eg_b_on_a"]["p"], 2) == 0.34
-    assert r["verdict"].startswith("fragile")
+    assert round(r["phillips_ouliaris_pz"]["p"], 3) == 0.0
+    assert abs(rev["stat"] - r["phillips_ouliaris_pz"]["stat"]) < 1e-9 * rev["stat"]   # direction-free
+    assert r["verdict"].startswith("cointegrated (one direction")
+
+
+def _ar1_noise(rng, n, phi, sd):
+    from scipy.signal import lfilter
+    return lfilter([1.0], [1.0, -phi], rng.normal(0, sd, n))
+
+
+def test_direction_rule_size_and_power():
+    """Both directions, or one direction plus Pz. On independent walks the rule keeps its size;
+    on a cointegrated pair with a noisy leg it finds what "both directions" misses (lag 1)."""
+    def run(gen, reps, seed):
+        rng = np.random.default_rng(seed)
+        both = either = rule = 0
+        for _ in range(reps):
+            y, x = gen(rng)
+            r = ct.pair_report(y, x, 0.05, 1, None)
+            rej = (ct.eg_rejects(r["eg_a_on_b"], 0.05), ct.eg_rejects(r["eg_b_on_a"], 0.05))
+            both += all(rej)
+            either += any(rej)
+            rule += r["verdict"].startswith("cointegrated")
+        return both / reps, either / reps, rule / reps
+    h0 = run(lambda g: (np.cumsum(g.normal(size=500)), np.cumsum(g.normal(size=500))), 500, 0)
+    h1 = run(lambda g: (lambda x: (0.5 * x + _ar1_noise(g, 500, 0.9, 3), x))(np.cumsum(g.normal(size=500))),
+             300, 1)
+    print(f"independent walks, n=500: both directions {h0[0]:.1%}, either {h0[1]:.1%}, rule {h0[2]:.1%} | "
+          f"y = 0.5x + AR(1) 0.9 noise sd 3: both {h1[0]:.1%}, rule {h1[2]:.1%}")
+    assert round(h0[0], 3) == 0.014 and round(h0[1], 3) == 0.074 and round(h0[2], 3) == 0.034   # SKILL.md
+    assert round(h1[0], 3) == 0.343 and h1[2] == 1.0                                            # SKILL.md
+
+
+def test_eg_p_value_is_asymptotic_and_the_critical_value_decides():
+    """statsmodels coint's p-value is MacKinnon's 1994 asymptotic surface; its critical values are
+    MacKinnon's 2010 finite-sample ones. In short samples the p-value rejects too often."""
+    from statsmodels.tsa.adfvalues import mackinnoncrit, mackinnonp
+    rng = np.random.default_rng(0)
+    x, y = np.cumsum(rng.normal(size=60)), np.cumsum(rng.normal(size=60))
+    e = ct.engle_granger(y, x)
+    assert e["p"] == mackinnonp(e["t"], regression="c", N=2)                      # asymptotic
+    assert np.allclose(e["crit_1_5_10"], mackinnoncrit(N=2, regression="c", nobs=59))
+    assert mackinnoncrit(N=2, regression="c", nobs=59)[1] < mackinnoncrit(N=2, regression="c", nobs=np.inf)[1]
+    reps, by_p, by_cv = 1000, 0, 0
+    for _ in range(reps):
+        x, y = np.cumsum(rng.normal(size=50)), np.cumsum(rng.normal(size=50))
+        e = ct.engle_granger(y, x)
+        by_p += e["p"] < 0.05
+        by_cv += ct.eg_rejects(e, 0.05)
+    print(f"independent walks, n=50, AIC lags: asymptotic p rejects {by_p / reps:.1%}, finite-sample "
+          f"critical value {by_cv / reps:.1%}")
+    assert round(by_p / reps, 3) == 0.097 and round(by_cv / reps, 3) == 0.078   # coint_test.py prints these
+    # a case where they disagree: the verdict follows the critical value
+    t_mid = (mackinnoncrit(N=2, regression="c", nobs=49)[1] + mackinnoncrit(N=2, regression="c", nobs=np.inf)[1]) / 2
+    fake = {"t": t_mid, "p": float(mackinnonp(t_mid, regression="c", N=2)),
+            "crit_1_5_10": list(mackinnoncrit(N=2, regression="c", nobs=49))}
+    assert fake["p"] < 0.05 and not ct.eg_rejects(fake, 0.05) and ct.eg_rejects(fake, 0.10)
+
+
+def test_short_sample_warning_quotes_the_measured_rates(tmp_path, capsys):
+    rng = np.random.default_rng(1)
+    p = _csv(tmp_path, "s.csv", A=np.exp(np.cumsum(rng.normal(0, .01, 60))), B=np.exp(np.cumsum(rng.normal(0, .01, 60))))
+    ct.main(["--input", p, "--a", "A", "--b", "B"])
+    out = capsys.readouterr().out
+    assert "Under 100 bars" in out and "7.8%" in out and "9.7%" in out
+    ct.main(["--input", p, "--screen"])
+    assert "9.7% of pairs" in capsys.readouterr().out
+
+
+def test_bonferroni_decides_the_verdict(tmp_path, capsys):
+    """--n-tested used to print a Bonferroni p of 1.0 under a bold 'cointegrated' verdict."""
+    rng = np.random.default_rng(12)
+    n = 400
+    x = np.cumsum(rng.normal(0, 0.01, n))
+    y = x + _ar1_noise(rng, n, 0.93, 0.006)
+    p = _csv(tmp_path, "w.csv", A=100 * np.exp(y), B=100 * np.exp(x))
+    one = ct.pair_report(y, x, 0.05, None, "aic")
+    many = ct.pair_report(y, x, 0.05, None, "aic", n_tested=435)
+    assert one["verdict"].startswith("cointegrated (both")
+    assert many["verdict"].startswith("not cointegrated after Bonferroni over 435") and many["p_bonferroni"] == 1.0
+    ct.main(["--input", p, "--a", "A", "--b", "B", "--n-tested", "435"])
+    assert "**Verdict at 5%: not cointegrated after Bonferroni over 435 pairs" in capsys.readouterr().out
 
 
 def test_johansen_two_series_over_rejects_at_n500():
@@ -81,6 +166,27 @@ def test_johansen_two_series_over_rejects_at_n500():
         rej += ct.johansen(np.c_[a, b])["rank"] > 0
     print("Johansen trace (constant, 1 lag) false positives, independent walks n=500:", rej / 500)
     assert rej / 500 == pytest.approx(0.106, abs=0.002)
+
+
+def test_johansen_over_rejection_is_the_constant_not_the_sample_size():
+    """statsmodels' det_order=0 is an unrestricted constant: its critical values assume prices
+    that drift. Driftless walks over-reject at n = 5000 as at n = 500; drifting ones do not. Pz,
+    the basket check coint_test.py prints beside it, keeps its size on driftless walks."""
+    rng = np.random.default_rng(0)
+    joh = pz = 0
+    for _ in range(1000):
+        a, b = np.cumsum(rng.normal(size=5000)), np.cumsum(rng.normal(size=5000))
+        joh += ct.johansen(np.c_[a, b])["rank"] > 0
+        pz += ct.phillips_ouliaris_pz(np.c_[a, b])["p"] < 0.05
+    rng = np.random.default_rng(0)
+    drift = 0
+    for _ in range(500):
+        a, b = np.cumsum(rng.normal(size=5000) + 0.05), np.cumsum(rng.normal(size=5000) - 0.05)
+        drift += ct.johansen(np.c_[a, b])["rank"] > 0
+    print(f"Johansen false positives at n=5000: driftless {joh / 1000:.1%}, drift 0.05 sd a bar "
+          f"{drift / 500:.1%}; Pz on the driftless walks {pz / 1000:.1%}")
+    assert round(joh / 1000, 3) == 0.110 and round(drift / 500, 3) == 0.050       # SKILL.md
+    assert 0.03 < pz / 1000 < 0.07
 
 
 def test_johansen_finds_one_relation_in_a_planted_basket():
@@ -206,11 +312,61 @@ def test_cli_inputs_fail_with_a_message(tmp_path):
         (hl.main, ["--input", flat, "--col", "B"], "constant"),
         (sb.main, ["--input", str(notime), "--a", "A", "--b", "B", "--window", "50"], "time column"),
         (sb.main, ["--input", tiny, "--a", "A", "--b", "B", "--window", "50"], "--window"),
+        (sb.main, ["--input", good, "--a", "A", "--b", "B", "--window", "50", "--oos-start", "soon"], "not a time"),
+        (ct.main, ["--input", good, "--a", "A", "--b", "B", "--formation-end", "soon"], "not a time"),
+        (ct.main, ["--input", good, "--a", "A", "--b", "B", "--n-tested", "0"], "at least 1"),
+        (hl.main, ["--input", good, "--col", "A", "--formation-end", "soon"], "not a time"),
     ]
     for fn, argv, msg in cases:
         with pytest.raises(SystemExit) as e:
             fn(argv)
         assert msg in str(e.value), (argv, e.value)
+
+
+def test_basket_cli_prints_johansen_pz_and_a_verdict(tmp_path, capsys):
+    rng = np.random.default_rng(3)
+    x1, x2 = np.cumsum(rng.normal(0, .01, 1000)), np.cumsum(rng.normal(0, .01, 1000))
+    y = 0.6 * x1 + 0.4 * x2 + _ar1_noise(rng, 1000, 0.8, 0.01)
+    p = _csv(tmp_path, "b.csv", Y=np.exp(y), X1=np.exp(x1), X2=np.exp(x2))
+    assert ct.phillips_ouliaris_pz(np.c_[y, x1, x2])["p"] < 0.01
+    ct.main(["--input", p, "--cols", "Y", "X1", "X2"])
+    out = capsys.readouterr().out
+    assert "Johansen rank at 5%: 1" in out and "Phillips-Ouliaris Pz" in out
+    assert "**Verdict at 5%: cointegrated (Johansen and Pz both reject).**" in out
+    w = np.cumsum(rng.normal(0, .01, (1000, 3)), axis=0)
+    p = _csv(tmp_path, "w.csv", A=np.exp(w[:, 0]), B=np.exp(w[:, 1]), C=np.exp(w[:, 2]))
+    ct.main(["--input", p, "--cols", "A", "B", "C", "--alpha", "0.1"])
+    assert "10% critical" in capsys.readouterr().out
+
+
+def test_bootstrap_matches_the_plain_recursion_and_is_fast():
+    """The AR(1) recursion runs in scipy's lfilter; the draws and the interval are unchanged."""
+    import math
+    import time
+
+    def loop_interval(phi, sd, n, reps, seed):
+        rng = np.random.default_rng(seed)
+        hls = np.empty(reps)
+        for i in range(reps):
+            e = rng.normal(0, sd, n + 1)
+            z = np.empty(n + 1)
+            z[0] = e[0] / math.sqrt(1 - phi ** 2)
+            for t in range(1, n + 1):
+                z[t] = phi * z[t - 1] + e[t]
+            hls[i] = hl.half_life(hl.kendall(hl.ar1(z)["phi"], n))
+        return tuple(np.percentile(hls, [5, 95]))
+    assert np.allclose(hl.bootstrap_interval(0.95, 1.0, 250, 200, 3), loop_interval(0.95, 1.0, 250, 200, 3),
+                       rtol=1e-12, atol=0)
+    t0 = time.perf_counter()
+    hl.bootstrap_interval(0.95, 1.0, 100_000, 20, 0)
+    assert time.perf_counter() - t0 < 5
+
+
+def test_half_life_under_one_bar_says_so(tmp_path, capsys):
+    rng = np.random.default_rng(0)
+    p = _csv(tmp_path, "s.csv", S=_ar1_noise(rng, 2000, 0.3, 1.0))
+    hl.main(["--input", p, "--col", "S", "--reps", "0"])
+    assert "Under one bar" in capsys.readouterr().out
 
 
 def test_bootstrap_interval_keeps_infinite_half_lives():

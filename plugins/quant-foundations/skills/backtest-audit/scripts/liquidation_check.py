@@ -10,6 +10,10 @@ Model (linear contracts, cross margin on the strategy's capital):
 With mmr = 0 (the default) this finds only bars where the account is wiped out, a lower bound
 on liquidations; pass your venue's maintenance margin rate for the tier you trade with --mmr.
 Isolated margin: pass the margin allocated to the position as --capital.
+Venues (Binance, OKX, Bybit) trigger liquidation on the MARK price. The traded high/low wicks
+further than the mark, so testing it is conservative: it can flag a wick the mark never followed.
+Pass the bar's mark high and low with --mark-high-col/--mark-low-col when you have them.
+Not modelled: the liquidation fee, tiered maintenance amounts, partial liquidation.
 
 Example:
     python liquidation_check.py --input bars.parquet --pos-col target --interval 5m \
@@ -28,8 +32,10 @@ import pandas as pd
 import recompute_pnl as rp
 
 
-def check(bars: pd.DataFrame, led: pd.DataFrame, capital: float, mmr: float = 0.0) -> dict:
-    """First liquidation (if any), whether a close-only check sees it, leverage and distance."""
+def check(bars: pd.DataFrame, led: pd.DataFrame, capital: float, mmr: float = 0.0,
+          high_col: str = "high", low_col: str = "low") -> dict:
+    """First liquidation (if any), whether a close-only check sees it, leverage and distance.
+    high_col/low_col: the bar extremes to test (the mark price's, when the bars carry them)."""
     if not capital or capital <= 0:
         raise ValueError("liquidation needs --capital (the margin behind the position)")
     if led.attrs.get("inverse"):
@@ -37,7 +43,12 @@ def check(bars: pd.DataFrame, led: pd.DataFrame, capital: float, mmr: float = 0.
     q = led["position"].to_numpy(float)
     F = led["fill_price"].to_numpy(float)
     c = bars["close"].to_numpy(float)
-    hi, lo = bars["high"].to_numpy(float), bars["low"].to_numpy(float)
+    for col in (high_col, low_col):
+        if col not in bars.columns:
+            raise ValueError(f"the bars have no column '{col}' (have {list(bars.columns)})")
+    hi, lo = bars[high_col].to_numpy(float), bars[low_col].to_numpy(float)
+    if np.isnan(hi).any() or np.isnan(lo).any():
+        raise ValueError(f"'{high_col}' or '{low_col}' has missing values; fill them or use the traded high/low")
     eq_end = capital + led["net_pnl"].cumsum().to_numpy()
     E = eq_end - q * (c - F) - led["funding"].to_numpy(float)
     held = q != 0
@@ -51,6 +62,7 @@ def check(bars: pd.DataFrame, led: pd.DataFrame, capital: float, mmr: float = 0.
         dist = np.where(held, np.abs(worst - p_liq) / F, np.nan)
     hit |= held & (E <= 0)
     out = dict(capital=capital, mmr=mmr, bars_held=int(held.sum()),
+               extremes="mark" if (high_col, low_col) != ("high", "low") else "traded",
                max_leverage=float(np.nanmax(lev)) if held.any() else 0.0,
                min_distance_to_liquidation=float(np.nanmin(dist)) if held.any() else float("nan"),
                liquidated=bool(hit.any()), liquidations=int(hit.sum()),
@@ -69,7 +81,10 @@ def check(bars: pd.DataFrame, led: pd.DataFrame, capital: float, mmr: float = 0.
 def markdown(r: dict) -> str:
     lines = ["# Liquidation check (bar high/low, not just the close)", "",
              f"- Capital {rp.fmt(r['capital'])}, maintenance margin rate {r['mmr']:g}; "
-             f"max leverage {rp.fmt(r['max_leverage'])}x over {r['bars_held']} bars held"]
+             f"max leverage {rp.fmt(r['max_leverage'])}x over {r['bars_held']} bars held",
+             "- Extremes tested: " + ("the mark price's high/low" if r.get("extremes") == "mark" else
+                                      "the traded high/low (venues liquidate on the mark price, which "
+                                      "wicks less: conservative; pass --mark-high-col/--mark-low-col)")]
     if r["liquidated"] and r["equity_exhausted"]:
         lines += [f"- **ACCOUNT GONE** by bar {r['first_bar']}: equity {rp.fmt(r['equity_at_bar_start'])} "
                   "at the bar's start (losses and costs used up the capital).",
@@ -96,13 +111,18 @@ def main(argv=None) -> int:
     rp.add_backtest_args(p)
     p.add_argument("--mmr", type=float, default=0.0,
                    help="maintenance margin rate (decimal) for your venue tier; default 0")
+    p.add_argument("--mark-high-col", help="column with each bar's MARK price high (default: traded high)")
+    p.add_argument("--mark-low-col", help="column with each bar's MARK price low (default: traded low)")
     p.add_argument("--json", help="write the result as JSON here")
     args = p.parse_args(argv)
     bars, target, funding, hs, prov = rp.load_inputs(args)
     if not args.capital:
         raise SystemExit("pass --capital: liquidation depends on the margin behind the position")
     led = rp.ledger_from_args(args, bars, target, funding, hs)
-    r = check(bars, led, args.capital, args.mmr)
+    try:
+        r = check(bars, led, args.capital, args.mmr, args.mark_high_col or "high", args.mark_low_col or "low")
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     print(f"Data: {prov}\n")
     print(markdown(r))
     if args.json:

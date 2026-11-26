@@ -342,3 +342,37 @@ def test_side_check_needs_significance_and_inputs_are_read_carefully(tmp_path, c
     assert ts.iloc[0] == pd.Timestamp("2025-05-01 00:00:00.5", tz="UTC")
     df = pd.DataFrame({"m": [1.0, 0.0], "price": [1.0, 1.0]})                # m read back as floats
     assert ofi.sign_trades(df, "binance-m", "m", "price").tolist() == [-1.0, 1.0]
+
+
+def test_overlapping_horizons_use_hansen_hodrick_and_hold_their_size():
+    """Bartlett at max(h, 4(n/100)^(2/9)) lags over-rejected for a persistent feature at h = 20."""
+    from scipy.signal import lfilter
+    rng = np.random.default_rng(0)
+    n, h, rho, sims = 2000, 20, 0.95, 200
+    rej = {"uniform": 0, "bartlett": 0}
+    for _ in range(sims):
+        x = lfilter([1.0], [1.0, -rho], rng.standard_normal(n + h + 500))[500:n + 500]
+        c = np.r_[0.0, np.cumsum(rng.standard_normal(n + h))]
+        fwd = c[np.arange(n) + 1 + h] - c[np.arange(n) + 1]      # overlapping h-bar returns, no signal
+        rej["uniform"] += abs(ofi.regress(x, fwd, h - 1, kernel="uniform")["t"]) > 1.96
+        rej["bartlett"] += abs(ofi.regress(x, fwd, ofi.newey_west_lags(n, h))["t"]) > 1.96
+    u, b = rej["uniform"] / sims, rej["bartlett"] / sims
+    print(f"null, h={h}, AR(1) {rho} feature, n {n}, {sims} sims: rejection at 5%: Hansen-Hodrick {u:.1%}, "
+          f"Newey-West {ofi.newey_west_lags(n, h)} lags {b:.1%}")
+    assert u <= 0.09 and b > u
+    bars = pd.DataFrame({"x": rng.standard_normal(500), "ret": rng.standard_normal(500),
+                         "fwd_1": rng.standard_normal(500), "fwd_5": rng.standard_normal(500)})
+    res = ofi.analyse(bars, "x", [1, 5], drop_empty=False)
+    assert res["predictive"]["5"]["hac"] == "uniform, 4 lags" and res["predictive"]["1"]["hac"].startswith("bartlett")
+
+
+def test_trades_mixing_ms_and_us_epochs_are_refused(tmp_path):
+    """Binance spot aggTrades are ms until 2024 and us from 2025: the max decided the unit and the
+    2024 rows landed in January 1970."""
+    a = pd.read_parquet(AGG).iloc[:200].copy()
+    a.loc[100:, "transact_time"] = a.loc[100:, "transact_time"] * 1000
+    p = tmp_path / "mixed.csv"
+    a.to_csv(p, index=False)
+    with pytest.raises(SystemExit, match="2025-01-01"):
+        ofi.main(["trades", "--input", str(p), "--time-col", "transact_time", "--side-col",
+                  "is_buyer_maker", "--side-convention", "binance-m"])

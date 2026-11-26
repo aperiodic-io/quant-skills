@@ -223,3 +223,31 @@ def test_eval_liquidation_wick_bar():
     assert r["extreme"] == 2671.60 and r["close"] == 2951.76
     assert 2700 < r["liquidation_price"] < 2720
     assert bars["close"].iloc[1:].min() / entry - 1 > -0.02
+
+
+def test_eval_funding_snipe_audit_fails_the_booked_funding(tmp_path):
+    """Run the audit on the script's own per-bar output: check 5 must FAIL the 29.69 of funding
+    booked for a short that holds no settlement (it used to PASS: 'no position is held')."""
+    ab = _load("audit_backtest")
+    bars, fund = load()
+    df, sel = user_entries(bars, fund)
+    res = pd.DataFrame({"time": df["time"], "gross": 0.0, "fee": 0.0, "funding": 0.0})
+    for i in np.flatnonzero(sel):                   # the script's trades, booked bar by bar
+        res.loc[i + 1, "gross"] = -NOTIONAL * (df.at[i + 1, "close"] / df.at[i, "close"] - 1)
+        res.loc[i + 1, "funding"] = NOTIONAL * df.at[i, "funding_rate"]
+        res.loc[[i, i + 1], "fee"] = FEE_BPS / 1e4 * NOTIONAL
+    res["pnl"] = res["gross"] - res["fee"] + res["funding"]
+    assert round(res["funding"].sum(), 2) == 29.69 and round(res["pnl"].sum(), 2) == -53.80
+    bars.assign(target=np.where(sel, -1.0, 0.0)).to_csv(tmp_path / "bars.csv", index=False)
+    fund.to_csv(tmp_path / "fund.csv", index=False)
+    res.to_csv(tmp_path / "res.csv", index=False)
+    out = tmp_path / "audit.json"
+    ab.main(["--input", str(tmp_path / "bars.csv"), "--pos-col", "target", "--interval", "5m",
+             "--sizing", "fixed-notional", "--capital", str(NOTIONAL), "--fee-bps", str(FEE_BPS),
+             "--funding-bars", str(tmp_path / "fund.csv"), "--results", str(tmp_path / "res.csv"),
+             "--same-bar", "--json", str(out)])
+    a = json.loads(out.read_text())
+    c5 = a["checks"][4]
+    print(f"\ncheck 5: {c5['status']}: {c5['evidence'][:110]}")
+    assert c5["status"] == "FAIL" and "11 settlements no position was held through" in c5["evidence"]
+    assert a["recomputed"]["settlements_held"] == 0 and a["recomputed"]["total_funding"] == 0.0

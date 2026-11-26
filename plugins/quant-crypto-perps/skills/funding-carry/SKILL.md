@@ -53,7 +53,8 @@ change these rules.
 1. **Get settled rates, not estimates.** If the user has the venue's settled history, use it. If
    they only have a running-estimate series, rebuild the settlements: the rate paid at T is in the
    bar that **ends** at T (labelled T minus one bar), never the bar labelled T. `carry.py`
-   refuses estimate bars (an update-count column, or rows under an hour apart) and says so.
+   refuses estimate bars (an update-count column, the bar columns `time` and `funding_rate`, or
+   rows under an hour apart) and says so.
    ```bash
    python3 scripts/settled_funding.py --input funding_5m.parquet --venue binance --out settled.csv
    ```
@@ -70,7 +71,9 @@ change these rules.
 3. **Compute the carry of the user's side.** Positive rate = longs pay shorts, on all three venues.
    The script infers each settlement's interval from the gaps when the file has no interval column
    (Binance's API export has none) and prints the counts: check them. A gap longer than the
-   venue's longest interval (8h; Hyperliquid 1h) is reported as missing settlements.
+   venue's longest interval (8h; Hyperliquid 1h) is reported as missing settlements; a gap that is
+   a multiple of the equal gaps on both sides (4h, 8h, 4h: one settlement missing on a 4h
+   contract) is flagged as possibly missing.
    ```bash
    python3 scripts/carry.py ledger --input settled.csv --side short --notional 100000
    python3 scripts/carry.py ledger --input settled.csv --side long --qty 2   # qty x markPrice column
@@ -86,11 +89,14 @@ change these rules.
    assumed.
 6. **Cash-and-carry.** Long spot, short perp: P&L = funding received + (basis at entry - basis at
    exit) x qty - fees on four fills - spot financing. Never report funding alone as the return.
+   Pass the holding period with `--start`/`--end`, or every settlement in the file is counted.
    ```bash
    python3 scripts/carry.py basis-trade --qty 1 --spot-entry 100000 --perp-entry 100050 \
      --spot-exit 101000 --perp-exit 101010 --funding-input settled.csv --fee-bps 5 \
-     --spot-financing-apr 0.05
+     --spot-financing-apr 0.05 --start 2025-05-10 --end 2025-05-20
    ```
+   It also prints the return on the spot leg's cost, simple a year; the perp margin is extra
+   capital outside that base.
 7. **Zero versus missing.** Where the estimate did not update for a whole interval
    (`status = no_update`) or the settled rate is exactly zero, the value is unconfirmed until the
    venue's settled history agrees. Validate with `--venue-history`; never fill gaps with zero and
@@ -120,14 +126,14 @@ change these rules.
   rebuilt zeros, so here zero was real. On BTC, the 2 intervals with no update were pinned at the
   0.01% baseline. "No update" means "unchanged"; only the venue's history tells it from a capture
   gap.
-- **Interval changes mid-month.** As read on 2026-11-24 (`references/venues.md`; re-check):
+- **Interval changes mid-month.** As read on 2026-11-26 (`references/venues.md`; re-check):
   Binance moves a contract to 1h after a capped settlement (since 2025-05-02) and back to 4h after
-  16 quiet hours (since 2026-01-02); OKX escalates 8h to 4h, 2h, 1h. A schedule read from one row
-  is wrong for the rest.
+  16 quiet hours (since 2026-01-02); OKX escalates 8h to 4h, 2h, 1h, except on its stock, ETF and
+  commodity perps. A schedule read from one row is wrong for the rest.
 - **Funding alone is not the trade's return.** Basis convergence, four fees, spot financing and
   the margin on the short perp (squeeze and liquidation risk) all belong in cash-and-carry P&L.
 - **Special rates.** Binance marks dividend adjustments on stock perps `rateType = Special`:
-  report them apart from carry.
+  report them apart from carry (`carry.py` prints the side's carry without them).
 
 ## How to report
 
