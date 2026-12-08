@@ -262,7 +262,8 @@ def shortfall(orders: pd.DataFrame, fills: pd.DataFrame, mkt: Market) -> pd.Data
             print(f"note: order {o.order_id} filled {Q} > target {X}; opportunity cost set by X - Q < 0",
                   file=sys.stderr)
         px_q = float((f["qty"] * f["price"]).sum())
-        mid_q = float((f["qty"] * f["mid_fill"]).sum())
+        has_all_mids = not len(f) or bool(f["mid_fill"].notna().all())
+        mid_q = float((f["qty"] * f["mid_fill"]).sum()) if has_all_mids else float("nan")
         r = {"order_id": o.order_id, "side": "buy" if s > 0 else "sell", "target_qty": X,
              "filled_qty": Q, "fill_rate": Q / X if X else np.nan,
              "avg_px": px_q / Q if Q else np.nan, "decision_mid": Pd, "arrival_mid": Pa,
@@ -270,8 +271,8 @@ def shortfall(orders: pd.DataFrame, fills: pd.DataFrame, mkt: Market) -> pd.Data
              "arrival_mid_age_s": float(age[1]) / 1e9 if age[1] < np.iinfo(np.int64).max else np.nan}
         r["delay"] = s * X * (Pa - Pd)
         r["execution"] = s * (px_q - Q * Pa)
-        r["at_fill"] = s * (px_q - mid_q)
-        r["drift"] = s * (mid_q - Q * Pa)
+        r["at_fill"] = s * (px_q - mid_q) if has_all_mids else float("nan")
+        r["drift"] = s * (mid_q - Q * Pa) if has_all_mids else float("nan")
         r["opportunity"] = s * (X - Q) * (Pe - Pa)
         r["fees"] = float(f["fee"].sum())
         r["total"] = r["delay"] + r["execution"] + r["opportunity"] + r["fees"]
@@ -292,6 +293,8 @@ def shortfall(orders: pd.DataFrame, fills: pd.DataFrame, mkt: Market) -> pd.Data
         r["vs_twap_bps"] = s * (r["avg_px"] - tw) / tw * 1e4 if Q and tw == tw else np.nan
         r["vs_close_bps"] = s * (r["avg_px"] - Pe) / Pe * 1e4 if Q else np.nan
         rows.append(r)
+    if not rows:
+        raise SystemExit("no parent orders to analyse")
     out = pd.DataFrame(rows)
     if stale:
         print(f"note: {len(stale)} benchmark mids come from a bar that closed a whole bar or more "
@@ -315,10 +318,12 @@ def shortfall(orders: pd.DataFrame, fills: pd.DataFrame, mkt: Market) -> pd.Data
 def aggregate(per: pd.DataFrame) -> dict:
     """Notional-weighted (the desk's cost) and, for contrast, the unweighted mean of bps."""
     def wavg(d):
-        n = d["paper_notional"].sum()
-        return {k: float(d[k].sum() / n * 1e4) for k in COMPONENTS + ["at_fill", "drift", "total",
-                                                                      "delay_on_filled",
-                                                                      "opportunity_from_decision"]}
+        res = {}
+        for k in COMPONENTS + ["at_fill", "drift", "total", "delay_on_filled", "opportunity_from_decision"]:
+            m = d[k].notna()
+            n = d.loc[m, "paper_notional"].sum()
+            res[k] = float(d.loc[m, k].sum() / n * 1e4) if n > 0 else float("nan")
+        return res
     out = {"orders": int(len(per)), "paper_notional": float(per["paper_notional"].sum()),
            "notional_weighted_bps": wavg(per),
            "simple_mean_total_bps": float(per["total_bps"].mean()),
@@ -350,22 +355,24 @@ def fit_impact(q_over_adv, daily_vol, cost_bps) -> dict:
 
 
 # ----------------------------------------------------------------------------- demo (free sample)
-def demo_files(bars: pd.DataFrame, outdir: Path, fee_bps: float = 2.0) -> tuple[Path, Path]:
-    """A simulated 30-minute TWAP buy of 6 BTC and a sell of 6 BTC that fills 5 of 6 slices, on the
-    sample's 5m bars: each child crosses the spread at a bar close (buys at the ask, sells at the
-    bid of the bar-end book). Decision 2 minutes before arrival. Simulated: not a real execution."""
+def demo_files(bars: pd.DataFrame, outdir: Path, fee_bps: float = 2.0,
+               interval: str = "5m") -> tuple[Path, Path]:
+    """A simulated 6-bar TWAP buy of 6 units and a sell of 6 units that fills 5 of 6 slices:
+    each child crosses the spread at a bar close (buys at the ask, sells at the bid of the
+    bar-end book). Simulated: not a real execution."""
     b = bars.reset_index(drop=True)
+    step = pd.Timedelta(qsio.interval_timedelta(interval))
     i0 = int(len(b) * 0.4)
     fills, orders = [], []
     for k, (oid, side, start, nfill) in enumerate([("D1", "buy", i0, 6), ("D2", "sell", i0 + 12, 5)]):
         arr = b.loc[start, "time"]
         orders.append({"order_id": oid, "side": side, "target_qty": 6.0,
                        "decision_ts": arr - pd.Timedelta(minutes=2), "arrival_ts": arr,
-                       "end_ts": arr + pd.Timedelta(minutes=30)})
+                       "end_ts": arr + 6 * step})
         for j in range(nfill):
             row = b.loc[start + j]
             px = row["ask_price"] if side == "buy" else row["bid_price"]
-            fills.append({"ts_fill": row["time"] + pd.Timedelta(minutes=5),
+            fills.append({"ts_fill": row["time"] + step,
                           "order_id": oid, "side": side, "qty": 1.0, "price": float(px),
                           "fee": float(px) * 1.0 * fee_bps / 1e4})
     fp, op = outdir / "demo_fills.csv", outdir / "demo_orders.csv"
@@ -394,7 +401,7 @@ def render(per: pd.DataFrame, agg: dict, mkt_kind: str, prov: str) -> str:
         return "n/a" if x != x else format(x, fmt)
     for r in per.itertuples():
         lines.append(f"| {r.order_id} | {r.side} | {r.filled_qty:g}/{r.target_qty:g} | {r.total_bps:.2f} | "
-                     f"{r.delay_bps:.2f} | {r.execution_bps:.2f} ({r.at_fill_bps:.2f} + {r.drift_bps:.2f}) | "
+                     f"{r.delay_bps:.2f} | {r.execution_bps:.2f} ({f(r.at_fill_bps, '.2f')} + {f(r.drift_bps, '.2f')}) | "
                      f"{r.opportunity_bps:.2f} | {r.fees_bps:.2f} | {f(r.vs_vwap_bps, '.2f')} | "
                      f"{f(r.participation, '.1%')} |")
     lines += ["",
@@ -469,6 +476,8 @@ def main(argv=None) -> int:
                                "_p": t[_col(t, ["price", "px"], "price")].astype("float64"),
                                "_q": t[_col(t, ["size", "quantity", "qty", "amount"], "size")].astype("float64")})
     if args.source == "aperiodic":
+        if args.quotes or args.input:
+            raise SystemExit("pass either --quotes/--input (your own data) or --source aperiodic, not both")
         bars = aperiodic_bars(args.sample)
         s = qsio.FREE_SAMPLES[args.sample]
         mkt = Market(bars=bars, interval=s["interval"], trades=trades)
@@ -487,7 +496,7 @@ def main(argv=None) -> int:
         if args.source != "aperiodic":
             raise SystemExit("--demo uses the free sample: add --source aperiodic --sample btc-5m")
         d = Path(tempfile.mkdtemp(prefix="tca-demo-"))
-        args.fills, args.orders = (str(x) for x in demo_files(bars, d))
+        args.fills, args.orders = (str(x) for x in demo_files(bars, d, interval=qsio.FREE_SAMPLES[args.sample]["interval"]))
         print(f"Demo: simulated orders written to {d} (not a real execution).\n")
     if not (args.fills and args.orders):
         raise SystemExit("pass --fills and --orders (or --demo with --source aperiodic)")

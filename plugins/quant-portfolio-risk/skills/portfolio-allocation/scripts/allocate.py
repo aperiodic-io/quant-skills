@@ -215,9 +215,7 @@ def load_panel(args) -> tuple[pd.DataFrame, str]:
         df = raw.set_index(t).select_dtypes("number")
     if df.shape[1] < 2:
         raise SystemExit(f"{df.shape[1]} numeric asset column(s): allocation needs at least two")
-    if prices:
-        df = df.pct_change(fill_method=None).iloc[1:]
-    else:
+    if not prices:
         vals = df.to_numpy(dtype="float64")
         if np.nanmin(vals) > 0 and np.nanmedian(vals) > 0.5:   # returns change sign; prices do not
             raise SystemExit(f"every value is positive and the median is {np.nanmedian(vals):,.4g}: "
@@ -228,10 +226,12 @@ def load_panel(args) -> tuple[pd.DataFrame, str]:
     df = df.dropna()
     if len(df) < n0:
         worst = holes.sort_values(ascending=False).head(3)
-        print(f"note: dropped {n0 - len(df)} of {n0} rows where an asset had no return "
+        print(f"note: dropped {n0 - len(df)} of {n0} rows where an asset had no {'price' if prices else 'return'} "
               f"(most missing: {', '.join(f'{k} {v:.0%}' for k, v in worst.items())}); weights use "
               "common timestamps only. A session-traded asset next to 24/7 ones loses its nights "
               "and weekends here: say so in the report.", file=sys.stderr)
+    if prices:
+        df = df.pct_change(fill_method=None).iloc[1:].dropna()
     if len(df) < 3 or (getattr(args, "cov", "sample") == "sample" and len(df) < 2 * df.shape[1]):
         raise SystemExit(f"{len(df)} rows for {df.shape[1]} assets: too few for a sample covariance; "
                          "add history or use --cov ledoit-wolf (and report its shrinkage)")
@@ -278,7 +278,7 @@ def rolling(ret: pd.DataFrame, method: str, lookback: int, every: int, cov_kind:
             cost = 0.0
         r = float(w @ R[t])
         port.append(r - cost)
-        w = w * (1 + R[t]) / (1 + r)  # drift
+        w = w * (1 + R[t]) / (1 + r) if 1 + r > 0 else np.zeros_like(w)  # drift
     return {"returns": pd.Series(port, index=ret.index[lookback:]), "weights": w_hist,
             "turnover_per_rebalance": float(np.mean(turn[1:])) if len(turn) > 1 else float("nan")}
 
@@ -298,6 +298,7 @@ def main(argv=None) -> int:
     ap.add_argument("--lookback", type=int, default=0, help="rolling: bars of history per rebalance (0 = one-shot)")
     ap.add_argument("--rebalance", type=int, default=1, help="rolling: bars between rebalances")
     ap.add_argument("--cost-bps", type=float, default=0.0, help="rolling: cost per unit of turnover, bps")
+    ap.add_argument("--out", default=None, help="rolling: write portfolio return series as CSV here")
     ap.add_argument("--json", default=None)
     args = ap.parse_args(argv)
     if args.source == "aperiodic":
@@ -320,15 +321,22 @@ def main(argv=None) -> int:
                   f"every {args.rebalance} bars, cost {args.cost_bps:g} bps per unit turnover.", "",
                   "| method | ann. return | ann. vol | Sharpe (rf 0) | turnover / rebalance |", "|---|---|---|---|---|"]
         out["rolling"] = {}
+        series_map = {}
         for m in methods:
             r = rolling(ret, m, args.lookback, args.rebalance, args.cov, args.hrp_variant, args.cost_bps)
             p = r["returns"]
+            series_map[m] = p
             mu, vol = p.mean() * ppy, p.std(ddof=1) * np.sqrt(ppy)
-            out["rolling"][m] = {"ann_return": mu, "ann_vol": vol, "sharpe": mu / vol if vol else float("nan"),
+            sr = mu / vol if vol else float("nan")
+            out["rolling"][m] = {"ann_return": mu, "ann_vol": vol, "sharpe": sr,
                                  "turnover_per_rebalance": r["turnover_per_rebalance"],
                                  "last_weights": dict(zip(assets, r["weights"][-1][1].tolist()))}
+            sr_s = f"{sr:.2f}" if np.isfinite(sr) else "n/a"
             lines.append(f"| {m}{' (' + args.hrp_variant + ')' if m == 'hrp' else ''} | {mu:.2%} | {vol:.2%} | "
-                         f"{mu / vol:.2f} | {r['turnover_per_rebalance']:.3f} |")
+                         f"{sr_s} | {r['turnover_per_rebalance']:.3f} |")
+        if args.out:
+            pd.DataFrame(series_map).rename_axis("time").reset_index().to_csv(args.out, index=False)
+            lines.append(f"\nWrote rolling portfolio returns to {args.out}.")
         lines.append("\nIn-sample statistics of one path: hand the return series to performance-metrics "
                      "and overfitting-control before comparing methods.")
     else:

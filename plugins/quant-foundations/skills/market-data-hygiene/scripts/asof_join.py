@@ -67,7 +67,7 @@ def asof_join(left: pd.DataFrame, right: pd.DataFrame, *, left_known: pd.Series,
         if pd.isna(pd.Series(k)).any():
             raise ValueError(f"{int(pd.isna(pd.Series(k)).sum())} {side} rows have no time; drop or fix "
                              "them before joining")
-    L = left.copy()
+    L = left.drop(columns=["right_known_at", "asof_age"], errors="ignore").copy()
     L["_key"] = _utc_index(left_known) - lat  # an Index assigns by position, not by label
     L["_order"] = range(len(L))
     R = right.copy()
@@ -75,8 +75,8 @@ def asof_join(left: pd.DataFrame, right: pd.DataFrame, *, left_known: pd.Series,
     R = R.rename(columns={c: f"{c}{suffix}" for c in R.columns
                           if c in L.columns and c not in (by, "right_known_at")})
     R["_key"] = R["right_known_at"]
-    out = pd.merge_asof(L.sort_values("_key"), R.sort_values("_key"), on="_key", by=by,
-                        direction="backward", allow_exact_matches=allow_exact_matches,
+    out = pd.merge_asof(L.sort_values("_key", kind="stable"), R.sort_values("_key", kind="stable"),
+                        on="_key", by=by, direction="backward", allow_exact_matches=allow_exact_matches,
                         tolerance=pd.Timedelta(tolerance) if tolerance else None)
     out = out.sort_values("_order").drop(columns=["_order"])
     out["asof_age"] = out["_key"] + lat - out["right_known_at"]

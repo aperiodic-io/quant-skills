@@ -77,7 +77,10 @@ def pbo(M, S: int = 16, chunk: int = 4096) -> dict:
         is_best.append(sr_is[np.arange(len(star)), star])
         oos_best.append(sr_oos[np.arange(len(star)), star])
     logits, is_best, oos_best = map(np.concatenate, (logits, is_best, oos_best))
-    slope, intercept = np.polyfit(is_best, oos_best, 1)
+    if np.ptp(is_best) > 0:
+        slope, intercept = np.polyfit(is_best, oos_best, 1)
+    else:
+        slope, intercept = float("nan"), float(oos_best.mean())
     return {"pbo": float((logits <= 0).mean()), "n_combinations": len(logits), "blocks": S,
             "rows_used": int(T - T % S), "rows_per_block": int(T // S), "n_configs": N,
             "logit_quantiles": {q: float(np.quantile(logits, float(q))) for q in ("0.05", "0.25", "0.5", "0.75", "0.95")},

@@ -70,17 +70,19 @@ def target_weights(r: pd.Series, target: float, ppy: float, hl_bars: float, cap:
                    window: int | None = None) -> pd.Series:
     """Target weight for each bar from returns up to t-1 (NaN during the warm-up)."""
     sig = rolling_sigma(r, window, same_bar) if window else ewma_sigma(r, hl_bars, same_bar)
-    w = (target / np.sqrt(ppy)) / sig
+    with np.errstate(divide="ignore", invalid="ignore"):
+        w = (target / np.sqrt(ppy)) / sig
+    w = w.where(sig > 0, 0.0).where(sig.notna())  # halted/zero-vol window -> flat, never max leverage
     w = w.clip(upper=cap)
     warm = (window or int(np.ceil(hl_bars))) if warmup is None else warmup
     w.iloc[:warm] = np.nan
     return w
 
 
-def hold(w: pd.Series, r: pd.Series, band: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+def hold(w: pd.Series, r: pd.Series, band: float = 0.0, cap: float | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Exposure held over each bar, and the trade at the close before it. Between trades the
     exposure drifts with the price; a trade restores the target, and with a band only when the
-    drifted exposure is more than `band` (relative) away from it. Flat during the warm-up."""
+    drifted exposure is more than `band` (relative) away from it (or above `cap`). Flat during the warm-up."""
     tgt = np.nan_to_num(w.to_numpy(dtype="float64"), nan=0.0)
     rv = r.to_numpy(dtype="float64")
     held, trade = np.empty(len(tgt)), np.empty(len(tgt))
@@ -91,7 +93,8 @@ def hold(w: pd.Series, r: pd.Series, band: float = 0.0) -> tuple[np.ndarray, np.
             d = e * (1 + rv[i - 1]) / g if g > 0 else 0.0      # g <= 0: the equity is gone
         else:
             d = 0.0
-        keep = band > 0 and d != 0 and tgt[i] != 0 and abs(tgt[i] - d) < band * abs(d)
+        over_cap = cap is not None and abs(d) > cap + 1e-12
+        keep = band > 0 and not over_cap and d != 0 and tgt[i] != 0 and abs(tgt[i] - d) < band * abs(d)
         e = d if keep else tgt[i]
         held[i], trade[i] = e, abs(e - d)
     return held, trade
@@ -101,7 +104,7 @@ def run(r: pd.Series, target: float, ppy: float, hl_bars: float, cap: float, ban
         cost_bps: float, warmup: int | None = None, same_bar: bool = False,
         window: int | None = None) -> dict:
     w = target_weights(r, target, ppy, hl_bars, cap, warmup, same_bar, window)
-    e, tr = hold(w, r, band)             # flat during the warm-up, so the first position is a trade
+    e, tr = hold(w, r, band, cap=cap)    # flat during the warm-up, so the first position is a trade
     held, turn = pd.Series(e, index=r.index), pd.Series(tr, index=r.index)
     scaled = (held * r - turn * cost_bps / 1e4)[w.notna()]
     rr = r.loc[scaled.index]
@@ -114,7 +117,7 @@ def run(r: pd.Series, target: float, ppy: float, hl_bars: float, cap: float, ban
         "underlying_vol": float(rr.std(ddof=1) * np.sqrt(ppy)),
         "ann_return": mu, "sharpe": mu / ann_vol if ann_vol else float("nan"),
         "mean_leverage": float(ww.mean()), "max_leverage": float(ww.max()),
-        "share_at_cap": float((w.loc[scaled.index] >= cap - 1e-12).mean()),
+        "share_at_cap": float((ww >= cap - 1e-12).mean()),
         "turnover_per_year": float(turn.loc[scaled.index].sum() / len(scaled) * ppy),
         "cost_drag_per_year": float(turn.loc[scaled.index].sum() * cost_bps / 1e4 / len(scaled) * ppy),
         "worst_bar_scaled": float(scaled.min()),
@@ -145,6 +148,7 @@ def main(argv=None) -> int:
     ap.add_argument("--cost-bps", type=float, default=0.0, help="cost per unit of turnover, bps")
     ap.add_argument("--show-lookahead", action="store_true",
                     help="also print what a same-bar estimator (look-ahead) would have reported")
+    ap.add_argument("--out", default=None, help="write targeted return series (time, ret, weight) as CSV here")
     ap.add_argument("--json", default=None)
     args = ap.parse_args(argv)
 
@@ -189,6 +193,7 @@ def main(argv=None) -> int:
              "| | value |", "|---|---|",
              f"| realised vol of the targeted series | {res['realised_vol']:.2%} ({res['ratio']:.2f}x target) |",
              f"| realised vol of the underlying | {res['underlying_vol']:.2%} |",
+             f"| Sharpe (annualised, rf 0) | {res['sharpe']:.2f} |" if np.isfinite(res["sharpe"]) else "| Sharpe (annualised, rf 0) | n/a |",
              f"| mean / max leverage | {res['mean_leverage']:.2f} / {res['max_leverage']:.2f} (cap {args.max_leverage:g}) |",
              f"| share of bars at the cap | {res['share_at_cap']:.1%} |",
              f"| turnover a year | {res['turnover_per_year']:.1f}x |",
@@ -206,11 +211,16 @@ def main(argv=None) -> int:
                   f"Sharpe {la['sharpe']:.2f}, worst bar {la['worst_bar_scaled']:.2%}; past-only: Sharpe "
                   f"{res['sharpe']:.2f}, worst bar {res['worst_bar_scaled']:.2%}."]
         res["lookahead"] = {k: v for k, v in la.items() if k not in ("weights", "held", "scaled")}
+    if args.out:
+        pd.DataFrame({"ret": res["scaled"], "weight": res["held"].loc[res["scaled"].index]}).rename_axis(
+            "time").reset_index().to_csv(args.out, index=False)
+        lines.append(f"\nWrote targeted returns to {args.out}.")
     lines.append("\nHand the targeted return series to performance-metrics for Sharpe and drawdowns.")
     print("\n".join(lines))
     if args.json:
         out = {k: v for k, v in res.items() if k not in ("weights", "held", "scaled")}
-        out.update({"data": prov, "interval": interval, "periods_per_year": ppy, "halflife": args.halflife})
+        est_meta = {"window": args.window} if args.window else {"halflife": args.halflife}
+        out.update({"data": prov, "interval": interval, "periods_per_year": ppy, **est_meta})
         with open(args.json, "w") as fh:
             json.dump(out, fh, indent=2, default=float)
     return 0

@@ -35,18 +35,16 @@ Two kinds of input, both in the canonical schema (rates as decimals, times in UT
 - **Running estimates as bars** (`funding`): `time` (bar open), `funding_rate`, optional
   `funding_rate_update_frequency` (0 = the estimate did not change in that bar).
 
-Use your own data: pass `--input file.parquet` (or .csv, or Binance's archive .zip) with the
-columns above. Or try it on Aperiodic's free sample (no key, no signup; this repository is
-published by Aperiodic): `--source aperiodic --sample btc-5m` (BTC-USDT perp on Binance, 5m funding
-bars, May 2025) or `--sample nvda-1h` (NVDA-USDT perp, 1h, July 2026). Aperiodic's `funding_rate`
-is the running estimate, so it goes through `settled_funding.py` first.
+Use your own data with `--input file.parquet` (or `.csv`, or Binance's archive `.zip`).
+Optionally, try Aperiodic's free no-key samples (this repository is published by Aperiodic):
+`--source aperiodic --sample btc-5m` (Binance BTC-USDT 5m, May 2025) or `--sample nvda-1h`
+(NVDA-USDT 1h, July 2026). Aperiodic's `funding_rate` is the running estimate, so rebuild
+settlements with `settled_funding.py` first; `aperiodic-data` also loads `derivative_price`,
+`basis`, and raw `funding_rate`.
 
-The scripts are in this skill's `scripts/` folder. Venue rules, with source links and the date they
-were read, are in `references/venues.md`: read it before any cross-venue comparison or whenever a
-venue's interval, cap, interest or payment price matters, and re-check the links, because venues
-change these rules.
-
-**With Aperiodic data (optional).** The datasets that fill these inputs: `funding` (the running estimate: rebuild settlements with `settled_funding.py`), `derivative_price` (mark, index and last), `basis`, and raw `funding_rate` for every change. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+Venue rules (with source links and read dates) live in `references/venues.md`: read it before any
+cross-venue comparison or when caps, interest, or payment prices matter, and re-check the links
+because venues change them.
 
 ## Procedure
 

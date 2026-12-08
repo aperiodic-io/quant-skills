@@ -13,12 +13,14 @@ is clean: run truncation_test.py on the feature functions too.
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import re
 import sys
+import tokenize
 from pathlib import Path
 
-LABEL_NAME = re.compile(r"(fwd|forward|future|target|label|^y$|^y_|_y$|next)", re.I)
+LABEL_NAME = re.compile(r"(fwd|forward|future|label|^y$|^y_|_y$|next|(?<!_)target(?!_(?:pos|weight|qty|size|holding)))", re.I)
 POSITION = r"(signal|signals|position|positions|pos|weight|weights|holding|holdings)"
 NEXT_RET = re.compile(r"fwd|forward|next|future|shift\(\s*-", re.I)
 
@@ -114,8 +116,27 @@ _RANK_OK = re.compile(r"(?:rolling|expanding|ewm|groupby)\(|\.over\(|axis\s*=\s*
 
 
 def blank_comments(code: str) -> str:
-    """Replace # comments with spaces, keeping offsets (strings containing # are rare in this code)."""
-    return re.sub(r"#[^\n]*", lambda m: " " * len(m.group(0)), code)
+    """Replace # comments and triple-quoted docstrings with spaces, preserving line/column offsets."""
+    lines = code.splitlines(keepends=True)
+    if not lines:
+        return code
+    starts = [0]
+    for ln in lines[:-1]:
+        starts.append(starts[-1] + len(ln))
+    buf = list(code)
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(code).readline))
+    except (tokenize.TokenError, IndentationError):
+        return re.sub(r"#[^\n]*", lambda m: " " * len(m.group(0)), code)
+    for tok in tokens:
+        is_doc = tok.type == tokenize.STRING and bool(re.match(r"^[rRbBuUfF]{0,2}(?:\"\"\"|''')", tok.string))
+        if tok.type == tokenize.COMMENT or is_doc:
+            s = starts[tok.start[0] - 1] + tok.start[1]
+            e = starts[tok.end[0] - 1] + tok.end[1]
+            for i in range(s, min(e, len(buf))):
+                if buf[i] != "\n":
+                    buf[i] = " "
+    return "".join(buf)
 
 
 RET_OPERAND = re.compile(r"ret|pct_change\(|\.diff\(", re.I)
@@ -230,7 +251,8 @@ def main(argv=None) -> int:
     if findings:
         print("| where | rule | severity | code | fix |\n|---|---|---|---|---|")
         for f in findings:
-            print(f"| {f['file']}:{f['line']} | {f['rule']} | {f['severity']} | `{f['code'][:70]}` | {f['fix']} |")
+            snip = f["code"][:70].replace("|", "\\|").replace("`", "'")
+            print(f"| {f['file']}:{f['line']} | {f['rule']} | {f['severity']} | `{snip}` | {f['fix']} |")
     n = sum(f["severity"] in ("leak", "check") for f in findings)
     print(f"\n{n} findings to fix or justify ({sum(f['severity'] == 'leak' for f in findings)} leak, "
           f"{sum(f['severity'] == 'check' for f in findings)} check); "

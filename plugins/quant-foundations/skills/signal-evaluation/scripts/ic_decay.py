@@ -74,16 +74,20 @@ def slope_t(x, y, lags: int = 0, kernel: str = "uniform") -> dict:
     se_naive = math.sqrt(float(u @ u) / (n - 2) / sxx)
     ic = float(np.corrcoef(x, y)[0, 1])
     if se_naive == 0:  # y is an exact linear function of x: no residual, no t-stat
-        return dict(n=n, ic=ic, slope=b, t_hac=float("nan"), t_naive=float("nan"),
+        return dict(n=n, ic=ic, slope=b, se_hac=se_hac, t_hac=float("nan"), t_naive=float("nan"),
                     se_ratio=float("nan"), kernel=used)
-    return dict(n=n, ic=ic, slope=b, t_hac=b / se_hac, t_naive=b / se_naive,
+    return dict(n=n, ic=ic, slope=b, se_hac=se_hac, t_hac=b / se_hac, t_naive=b / se_naive,
                 se_ratio=se_hac / se_naive, kernel=used)
 
 
 def ic_with_ci(x, y, lags=0, kernel="uniform", z=1.959963984540054) -> dict:
-    """IC with a 95% interval: the t-stat of the slope maps to the correlation's standard error."""
+    """IC with a 95% interval: the slope's HAC standard error scaled by std(x)/std(y)."""
+    x = np.asarray(x, float)
+    y = np.asarray(y, float)
     r = slope_t(x, y, lags, kernel)
-    se = abs(r["ic"] / r["t_hac"]) if r["t_hac"] not in (0.0,) and not math.isnan(r["t_hac"]) else float("nan")
+    sx, sy = (float(x.std()), float(y.std())) if len(x) else (0.0, 0.0)
+    se_hac = r.get("se_hac", float("nan"))
+    se = se_hac * (sx / sy) if (sy > 0 and not math.isnan(se_hac)) else float("nan")
     r.update(ci_low=r["ic"] - z * se, ci_high=r["ic"] + z * se)
     return r
 
@@ -173,19 +177,38 @@ def evaluate(df: pd.DataFrame, signal: str, *, price_col: str | None = "close",
         sel = (b == k) & f0.notna()
         q.append(dict(bucket=k, n=int(sel.sum()), mean_fwd_bps=float(f0[sel].mean() * 1e4)))
     tb = ((b == quantiles) | (b == 1)) & f0.notna()
-    spread = slope_t((b[tb] == quantiles).astype(float), f0[tb], h0 - 1, kernel)
+    tb_t = float("nan")
+    if int(tb.sum()) >= 10:
+        x_tb = (b[tb] == quantiles).astype(float).to_numpy()
+        y_tb = f0[tb].to_numpy(float)
+        if x_tb.std() > 0 and y_tb.std() > 0:
+            xd, yd = x_tb - x_tb.mean(), y_tb - y_tb.mean()
+            sxx = float(xd @ xd)
+            beta = float(xd @ yd) / sxx
+            u = yd - beta * xd
+            # Keep original bar spacing for HAC lags: non-selected bars contribute 0 to the score.
+            g_full = np.zeros(len(df), float)
+            g_full[tb.to_numpy()] = xd * u
+            lrv = long_run_var(g_full, h0 - 1, kernel)
+            if lrv <= 0 and kernel == "uniform":
+                lrv = long_run_var(g_full, h0 - 1, "bartlett")
+            se_tb = math.sqrt(len(df) * lrv) / sxx if lrv > 0 else float("nan")
+            tb_t = beta / se_tb if se_tb > 0 else float("nan")
     out["quantiles"] = dict(horizon=h0, window=bucket_window, buckets=q,
                             top_minus_bottom_bps=q[-1]["mean_fwd_bps"] - q[0]["mean_fwd_bps"],
-                            t_hac=spread["t_hac"])
+                            t_hac=tb_t)
 
-    # turnover and the break-even cost of sign(signal) held one bar
-    sign = np.sign(s).fillna(0.0)
+    # turnover and the break-even cost of sign(signal) held one bar (missing bars stay flat without fake flips)
+    sign_raw = np.sign(s)
+    sign_valid = sign_raw.dropna()
     fwd1 = r1.shift(-(latency + 1))
-    m = fwd1.notna()
-    gross = float((sign[m] * fwd1[m]).mean())
-    turn = float(sign.diff().abs().fillna(sign.abs())[m].mean())
+    m = sign_raw.notna() & fwd1.notna()
+    gross = float((sign_raw[m] * fwd1[m]).mean()) if m.any() else float("nan")
+    turn_valid = sign_valid.diff().abs().fillna(sign_valid.abs())
+    turn = float(turn_valid.reindex(df.index)[m].mean()) if m.any() else 0.0
+    flip_rate = float((sign_valid.diff().abs() > 0).iloc[1:].mean()) if len(sign_valid) > 1 else float("nan")
     out["turnover"] = dict(signal_autocorr_1=float(s.autocorr(1)),
-                           sign_flip_rate=float((sign.diff().abs() > 0)[1:].mean()),
+                           sign_flip_rate=flip_rate,
                            sign_rule_gross_bps_per_bar=gross * 1e4,
                            sign_rule_breakeven_bps_per_side=gross / turn * 1e4 if turn > 0 else float("nan"))
 
@@ -213,8 +236,9 @@ def fit_half_life(k, ic, t) -> dict:
         return dict(half_life_bars=float("nan"), A=float("nan"), lam=float("nan"),
                     note="fewer than 3 lags with an IC: no decay to fit")
     f = lambda kk, A, lam: A * np.exp(-lam * (kk - 1))
+    p0_a = float(np.clip(ic[0], -1.0 + 1e-9, 1.0 - 1e-9))
     try:
-        (A, lam), _ = optimize.curve_fit(f, k, ic, p0=(ic[0], 0.3),
+        (A, lam), _ = optimize.curve_fit(f, k, ic, p0=(p0_a, 0.3),
                                          bounds=([-1.0, 1e-6], [1.0, 20.0]))
     except RuntimeError:
         return dict(half_life_bars=float("nan"), A=float("nan"), lam=float("nan"), note="fit failed")
@@ -268,8 +292,10 @@ def evaluate_panel(df: pd.DataFrame, signal: str, asset_col: str, time_col: str 
         F = fwd(h)
         ics = _row_corr(S, F, rank=True).dropna()
         pic = _row_corr(S, F, rank=False).dropna()
+        sd_ics = float(ics.std()) if len(ics) > 1 else 0.0
         rows.append(dict(h=h, rank_ic=float(ics.mean()), t_hac=_mean_t(ics.to_numpy(), h - 1, kernel),
-                         t_naive=_mean_t(ics.to_numpy(), 0, kernel), ic_ir=float(ics.mean() / ics.std()),
+                         t_naive=_mean_t(ics.to_numpy(), 0, kernel),
+                         ic_ir=float(ics.mean() / sd_ics) if sd_ics > 0 else float("nan"),
                          ic=float(pic.mean()), t_ic_hac=_mean_t(pic.to_numpy(), h - 1, kernel),
                          dates=len(ics)))
     out["predictive"] = rows
@@ -419,7 +445,10 @@ def main(argv=None) -> int:
     if args.asset_col and args.source == "file" and args.input:
         df, prov = _load_panel(args.input, args.time_col, args.asset_col), f"your file {args.input}"
     else:
-        df, prov = qsio.load_from_args(args)
+        try:
+            df, prov = qsio.load_from_args(args)
+        except (ValueError, FileNotFoundError) as exc:
+            raise SystemExit(str(exc)) from None
     if args.source == "aperiodic":
         args.interval = args.interval or qsio.FREE_SAMPLES[args.sample]["interval"]
         if args.price_col not in df.columns:
@@ -480,7 +509,15 @@ def main(argv=None) -> int:
         print(markdown(res, args.interval, prov))
         print()
     if args.json:
-        Path(args.json).write_text(json.dumps(results, indent=2, default=float))
+        def _clean(v):
+            if isinstance(v, float):
+                return None if (math.isnan(v) or math.isinf(v)) else v
+            if isinstance(v, dict):
+                return {k: _clean(val) for k, val in v.items()}
+            if isinstance(v, list):
+                return [_clean(val) for val in v]
+            return v
+        Path(args.json).write_text(json.dumps(_clean(results), indent=2, default=float))
     return 0
 
 

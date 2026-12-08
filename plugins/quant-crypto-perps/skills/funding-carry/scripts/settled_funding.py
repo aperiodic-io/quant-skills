@@ -45,15 +45,10 @@ UPDATE_NAMES = ["funding_rate_update_frequency", "n_updates", "updates"]
 def parse_time(s: pd.Series) -> pd.Series:
     """Datetimes, ISO strings, or epoch numbers (unit inferred from magnitude) to UTC.
     Epoch numbers sent as strings (OKX's API sends "1703059200000") count as numbers."""
-    if not pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_datetime64_any_dtype(s):
-        num = pd.to_numeric(s, errors="coerce")
-        if num.notna().any() and num.notna().sum() == s.notna().sum():
-            s = num
-    if pd.api.types.is_numeric_dtype(s):
-        v = float(pd.Series(s).dropna().abs().median())
-        unit = "ns" if v > 1e17 else "us" if v > 1e14 else "ms" if v > 1e11 else "s"
-        return pd.to_datetime(s, unit=unit, utc=True)
-    return pd.to_datetime(s, utc=True)
+    try:
+        return qsio.to_utc(s, "time")
+    except ValueError as exc:
+        raise SystemExit(f"error: {exc}") from None
 
 
 def first_col(df: pd.DataFrame, names: list[str]) -> str | None:
@@ -101,6 +96,9 @@ def load_venue_history(path: str, default_h: float) -> tuple[pd.DataFrame, str]:
     if tcol is None:
         raise SystemExit(f"{path}: no settlement time column (one of {TIME_NAMES})")
     out = pd.DataFrame({"settle_ts": parse_time(raw[tcol]).dt.round("1min")})
+    if out["settle_ts"].duplicated().any():
+        dups = int(out["settle_ts"].duplicated().sum())
+        raise SystemExit(f"{path}: {dups} duplicated settlement timestamp(s); de-duplicate first")
     rcol = first_col(raw, RATE_NAMES)
     if rcol is not None:
         out["venue_rate"] = pd.to_numeric(raw[rcol], errors="coerce").astype(float)
@@ -121,6 +119,8 @@ def fixed_schedule(start: pd.Timestamp, end: pd.Timestamp, interval_h: float,
                    inclusive: str = "left") -> pd.DataFrame:
     """Settlements every interval_h hours aligned to 00:00 UTC, in [start, end) (inclusive="both":
     [start, end], for an end that is the close of the last bar)."""
+    if not (interval_h > 0):
+        raise ValueError(f"interval_h must be positive, got {interval_h:g}")
     step = pd.Timedelta(hours=interval_h)
     first = start.floor("D")
     while first < start:
@@ -191,6 +191,10 @@ def validate(m: pd.DataFrame, tol: float) -> dict | None:
     if "venue_rate" not in m.columns or m["venue_rate"].isna().all():
         return None
     v = m[m["rate"].notna() & m["venue_rate"].notna()]
+    if v.empty:
+        return {"compared": 0, "within_tol": 0, "tol": tol, "share_within_tol": None,
+                "max_abs_err": None, "median_abs_err": None, "labelled_bar_share_within_tol": None,
+                "rebuilt_zeros": 0, "zeros_confirmed_by_venue": 0, "venue_mean_rate": None}
     err = (v["rate"] - v["venue_rate"]).abs()
     lab = v[v["rate_labelled"].notna()]
     err_lab = (lab["rate_labelled"] - lab["venue_rate"]).abs()
@@ -234,9 +238,6 @@ def main(argv: list[str] | None = None) -> int:
         if col not in bars.columns:
             raise SystemExit(f"column '{col}' not found; columns are {list(bars.columns)}. "
                              "Pass --time-col / --rate-col.")
-    if bars[tc].dt.year.max() < 1990:
-        raise SystemExit(f"'{tc}' parsed to 1970: it is probably epoch milliseconds. Convert it to "
-                         "datetimes (pd.to_datetime(x, unit='ms', utc=True)) and save again.")
     bars[args.rate_col] = bars[args.rate_col].astype(float)
     updates_col = args.updates_col or first_col(bars, UPDATE_NAMES)
     if len(bars) < 2 and not args.bar_interval:
@@ -254,13 +255,15 @@ def main(argv: list[str] | None = None) -> int:
     else:
         bar = spacing
     data_start, data_end = bars[tc].iloc[0], bars[tc].iloc[-1] + bar
-    start = pd.Timestamp(args.start, tz="UTC") if args.start else data_start
-    end = pd.Timestamp(args.end, tz="UTC") if args.end else data_end
+    start = pd.to_datetime(args.start, utc=True) if args.start else data_start
+    end = pd.to_datetime(args.end, utc=True) if args.end else data_end
     # --end is exclusive; without it the window runs to the CLOSE of the last bar, and the
     # settlement at that instant is in the data (it is the last bar's value), so keep it.
     end_incl = "left" if args.end else "both"
 
-    default_h = args.interval_h or DEFAULT_INTERVAL_H[args.venue]
+    default_h = args.interval_h if args.interval_h is not None else DEFAULT_INTERVAL_H[args.venue]
+    if not (default_h > 0):
+        raise SystemExit(f"--interval-h must be positive, got {default_h:g}")
     if args.venue_history:
         sched, how = load_venue_history(args.venue_history, default_h)
         before_end = sched["settle_ts"] < end if args.end else sched["settle_ts"] <= end

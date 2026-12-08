@@ -69,6 +69,10 @@ class PurgedKFold:
             raise ValueError("samples must be sorted by t0 (time order)")
         if (self.t1 < self.t0).any():
             raise ValueError("a label ends before it starts (t1 < t0)")
+        if self.embargo < 0:
+            raise ValueError(f"embargo must be >= 0, got {self.embargo}")
+        if len(self.t1) < self.n_splits:
+            raise ValueError(f"need at least {self.n_splits} rows for {self.n_splits} folds (got {len(self.t1)})")
 
     def get_n_splits(self, X=None, y=None, groups=None) -> int:
         return self.n_splits
@@ -142,7 +146,9 @@ def make_model(name: str, seed: int = 0):
         return RandomForestClassifier(n_estimators=200, min_samples_leaf=5, n_jobs=-1, random_state=seed)
     if name == "logistic":
         from sklearn.linear_model import LogisticRegression
-        return LogisticRegression(max_iter=1000)
+        from sklearn.pipeline import make_pipeline
+        from sklearn.preprocessing import StandardScaler
+        return make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
     if name == "gbm":
         from sklearn.ensemble import HistGradientBoostingClassifier
         return HistGradientBoostingClassifier(random_state=seed)
@@ -241,7 +247,8 @@ def main(argv=None) -> dict:
             if t1.isna().any():
                 raise SystemExit(f"{int(t1.isna().sum())} rows have no '{args.t1_col}' (label end unknown): "
                                  "drop them; an unknown label end cannot be purged")
-            if t1.dtype.kind in "iu" and t1.max() >= 1e9:  # epoch seconds or ms, not row numbers
+            is_int = t1.dtype.kind in "iu" or (t1.dtype.kind == "f" and bool((t1 == t1.round()).all()))
+            if is_int and t1.max() >= 1e9:  # epoch seconds or ms, not row numbers
                 if not has_time:
                     raise SystemExit(f"'{args.t1_col}' holds epoch times (up to {t1.max()}), not row numbers "
                                      f"(the file has {n} rows): add the label start as a '{args.time_col}' column")
@@ -249,7 +256,7 @@ def main(argv=None) -> dict:
                     t0, t1 = _times(df[args.time_col]), _times(qsio.to_utc(t1, args.t1_col))
                 except ValueError as e:
                     raise SystemExit(str(e)) from None
-            elif t1.dtype.kind in "iu":  # label end as a row number
+            elif is_int:  # label end as a row number
                 t0, t1 = np.arange(n), t1.to_numpy(dtype="int64")
             elif not has_time:
                 raise SystemExit(f"'{args.t1_col}' is not a row number, so it needs the label start too: "
@@ -269,12 +276,14 @@ def main(argv=None) -> dict:
             X, y = df[cols].to_numpy(dtype=float), df[args.label].to_numpy()
     try:
         span = label_span_rows(t0, t1)
-        PurgedKFold(args.folds, t1=t1, t0=t0)
+        emb = span if args.embargo is None else args.embargo
+        PurgedKFold(args.folds, t1=t1, t0=t0, embargo=emb)
     except (ValueError, TypeError) as e:
         raise SystemExit(f"cannot build the folds: {e}") from None
-    emb = span if args.embargo is None else args.embargo
     res: dict = {"label_span_rows": span, "embargo": emb, "folds": args.folds}
     if args.splits_only:
+        if args.cpcv:
+            raise SystemExit("--splits-only prints PurgedKFold indices only; omit --splits-only to run --cpcv")
         cv = PurgedKFold(args.folds, t1=t1, t0=t0, embargo=emb)
         res["fold_summary"] = cv.describe()
         res["splits"] = [{"train": tr.tolist(), "test": te.tolist()} for tr, te in cv.split()]

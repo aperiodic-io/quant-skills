@@ -27,8 +27,9 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-import qsio
-from to_canonical import map_bars
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import qsio  # noqa: E402
+from to_canonical import map_bars  # noqa: E402
 
 PRICING = "https://aperiodic.io/pricing"
 # Metrics dataset ids (catalog of 2026-11-24, references/catalog.md), plus the SDK's `vwap` and
@@ -59,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="a free slice, no key: btc-5m (May 2025) or nvda-1h (July 2026)")
     p.add_argument("--exchange", choices=["binance-futures", "okx-perps", "hyperliquid-perps"])
     p.add_argument("--symbol", help="Atlas id, e.g. perpetual-BTC-USDT:USDT")
-    p.add_argument("--interval", help="1m, 5m, 15m, 30m, 1h, 4h, 1d")
+    p.add_argument("--interval", help="15s, 30s, 1m, 5m, 15m, 30m, 1h, 4h, 1d")
     p.add_argument("--start", help="YYYY-MM-DD (inclusive)")
     p.add_argument("--end", help="YYYY-MM-DD (inclusive)")
     p.add_argument("--clock", choices=["exchange", "recv"], default="exchange",
@@ -108,18 +109,21 @@ def main(argv: list[str] | None = None) -> int:
     s = qsio.FREE_SAMPLES.get(a.sample, {})
     venue, symbol = a.exchange or s["exchange"], a.symbol or s["symbol"]
     interval = a.interval or s["interval"]
+    req_start, req_end = a.start or s.get("start"), a.end or s.get("end")
+    is_free = qsio._matching_sample(venue, symbol, interval, qsio._as_date(req_start), qsio._as_date(req_end)) is not None
     if a.canonical:
         df = map_bars(df, venue=venue, symbol=symbol, interval=interval, clock=a.clock)
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(out, index=False)
     t = df["time"]
+    first_known = qsio.bar_close(t.iloc[:1], interval).iloc[0]
     prov = {
         "source": "Aperiodic (aperiodic.io)",
-        "access": "free sample, no key" if a.sample else "your Aperiodic key",
+        "access": "free sample, no key" if is_free else "your Aperiodic key",
         "dataset": a.dataset, "venue": venue, "symbol": symbol, "interval": interval,
         "clock": a.clock, "timestamp_param": timestamp,
-        "requested": {"start": a.start or s.get("start"), "end": a.end or s.get("end")},
+        "requested": {"start": req_start, "end": req_end},
         "first_bar": str(t.min()), "last_bar": str(t.max()), "rows": int(len(df)),
         "bar_label": "left: time is the bar open; values are known at time + interval",
         "dtypes": "floats cast to float64 on load (Aperiodic ships volume, notional, funding as float32)",
@@ -132,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
           f"Source: Aperiodic {a.dataset}, {symbol} on {venue}, {interval} bars, "
           f"{prov['first_bar']} to {prov['last_bar']} ({prov['access']}, clock={a.clock}).\n"
           f"Bars are left-labelled: the bar stamped {t.min():%Y-%m-%d %H:%M} is known at "
-          f"{t.min() + qsio.interval_timedelta(interval):%Y-%m-%d %H:%M} UTC.")
+          f"{first_known:%Y-%m-%d %H:%M} UTC.")
     return 0
 
 

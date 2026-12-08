@@ -138,7 +138,7 @@ def psr(sr: float, n: int, skew: float = 0.0, kurt: float = 3.0, sr_star: float 
 def min_trl(sr: float, skew: float = 0.0, kurt: float = 3.0, sr_star: float = 0.0,
             alpha: float = 0.05) -> float:
     """Minimum track record length in observations for PSR(sr_star) >= 1 - alpha."""
-    if sr <= sr_star:
+    if math.isnan(sr) or math.isnan(skew) or math.isnan(kurt) or sr <= sr_star:
         return float("inf")
     return 1.0 + (1.0 - skew * sr + (kurt - 1.0) / 4.0 * sr ** 2) * (N01.inv_cdf(1 - alpha) / (sr - sr_star)) ** 2
 
@@ -203,7 +203,11 @@ def bootstrap_sharpe(excess: np.ndarray, ppy: float, reps: int, seed: int = 0) -
     from arch.bootstrap import StationaryBootstrap, optimal_block_length
     block = max(1.0, float(optimal_block_length(excess)["stationary"].iloc[0]))
     bs = StationaryBootstrap(block, excess, seed=np.random.default_rng(seed))
-    sims = bs.apply(lambda a: np.array([a.mean() / a.std(ddof=1)]), reps)[:, 0] * math.sqrt(ppy)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        sims = bs.apply(lambda a: np.array([a.mean() / a.std(ddof=1)]), reps)[:, 0] * math.sqrt(ppy)
+    sims = sims[np.isfinite(sims)]
+    if not len(sims):
+        return float("nan"), float("nan"), block
     lo, hi = np.percentile(sims, [2.5, 97.5])
     return float(lo), float(hi), block
 
@@ -215,8 +219,8 @@ def compute(r, ppy: float, times=None, interval_seconds: float | None = None, rf
     they are converted to per period here (rf compounding: (1 + rf)^(1/ppy) - 1)."""
     r = np.asarray(r, dtype=float)
     n = len(r)
-    if n < 3:
-        raise SystemExit(f"only {n} returns; need at least 3")
+    if n < 4:
+        raise SystemExit(f"only {n} returns; need at least 4 (sample kurtosis requires 4)")
     warn: list[str] = []
     rf_p = (1.0 + rf) ** (1.0 / ppy) - 1.0
     mar_p = rf_p if mar is None else (1.0 + mar) ** (1.0 / ppy) - 1.0
@@ -259,7 +263,10 @@ def compute(r, ppy: float, times=None, interval_seconds: float | None = None, rf
     total = float(np.prod(1.0 + r) - 1.0)
     out["total_return"] = total
     out.update(years_for_cagr=cagr_years, cagr_basis=basis)
-    if cagr_years >= min_years:
+    if total <= -1.0:
+        out["cagr"] = None
+        out["cagr_note"] = "not defined: compounded equity reached zero or below (total return <= -100%)"
+    elif cagr_years >= min_years:
         out["cagr"] = float((1.0 + total) ** (1.0 / cagr_years) - 1.0)
     else:
         out["cagr"] = None
@@ -278,7 +285,7 @@ def compute(r, ppy: float, times=None, interval_seconds: float | None = None, rf
                sharpe_if_252=sr * math.sqrt(252) if ppy > 252 * 1.01 else None,
                sharpe_se_per_period=se,
                sharpe_ci95_annual=[(sr - z * se) * math.sqrt(ppy), (sr + z * se) * math.sqrt(ppy)])
-    lags = acf_lags or newey_west_lags(n)
+    lags = min(acf_lags or newey_west_lags(n), n - 1)
     from statsmodels.tsa.stattools import acf
     if sd > 0:
         rhos = acf(ex, nlags=lags, fft=True)[1:]
@@ -350,7 +357,7 @@ def compute(r, ppy: float, times=None, interval_seconds: float | None = None, rf
             sd_wd, sd_we = float(r[~wk].std(ddof=1)), float(r[wk].std(ddof=1))
             out["by_session"] = {"weekday_vol_annual": sd_wd * math.sqrt(ppy),
                                  "weekend_vol_annual": sd_we * math.sqrt(ppy),
-                                 "weekend_to_weekday_vol": sd_we / sd_wd,
+                                 "weekend_to_weekday_vol": sd_we / sd_wd if sd_wd > 0 else float("nan"),
                                  "weekday_n": int((~wk).sum()), "weekend_n": int(wk.sum())}
     out["warnings"] = warn
     return out
@@ -584,8 +591,16 @@ def main(argv=None) -> dict:
     if args.tearsheet:
         print(f"\nTearsheet: {args.tearsheet} (quantstats, periods_per_year={ppy:g})")
     if args.json:
+        def _clean(v):
+            if isinstance(v, float):
+                return None if (math.isnan(v) or math.isinf(v)) else v
+            if isinstance(v, dict):
+                return {k: _clean(val) for k, val in v.items()}
+            if isinstance(v, list):
+                return [_clean(val) for val in v]
+            return v
         with open(args.json, "w") as f:
-            json.dump(res, f, indent=2, default=float)
+            json.dump(_clean(res), f, indent=2, default=float)
     return res
 
 

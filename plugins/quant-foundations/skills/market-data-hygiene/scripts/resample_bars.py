@@ -60,6 +60,9 @@ def resample_bars(df: pd.DataFrame, src: str, dst: str, *, time_col: str = "time
     if dup:
         raise ValueError(f"{dup} duplicated '{time_col}' values: de-duplicate deliberately first "
                          "(check_data.py), or the bucket counts are wrong")
+    if not t.is_monotonic_increasing:
+        raise ValueError(f"'{time_col}' is not sorted ascending: sort the bars by time first, or "
+                         "open/close within each bucket will be wrong")
     off = int((t != t.dt.floor(qsio.interval_timedelta(src))).sum())
     if off:
         raise ValueError(f"{off} timestamps are not on the {src} grid: check --from, or whether the "

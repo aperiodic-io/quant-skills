@@ -16,24 +16,19 @@ metadata:
 
 # Performance metrics
 
-Turns a return series into the numbers people quote, with the annualisation stated and the
-uncertainty attached. The model knows the formulas. What goes wrong is the plumbing: a library
-left at its equity default of 252, a CAGR extrapolated from a month, a Sharpe with no interval,
-sqrt-of-time scaling on autocorrelated returns, a risk-free rate in the wrong units. The script
-does the plumbing and says which periods per year it used and why.
+Computes Sharpe, Sortino, volatility, CAGR, drawdowns, PSR, MinTRL and optional tearsheets with
+explicit annualisation, confidence intervals and autocorrelation adjustments.
 
 ## Data
 
 Simple per-period returns as decimals (0.001, not 0.1%), or an equity curve, or a price for buy
 and hold. `time` is the bar open in UTC (left-labelled); other names via `--time-col`.
 
-Use your own data: pass `--input file.parquet` (or `.csv`) with columns `time` and `ret`, or
-`time` and `equity` (`--equity-col equity`), or `time` and `close` (`--price-col close`). Or try
-it on Aperiodic's free sample (no key, no signup; this repository is published by Aperiodic):
-`--source aperiodic --sample btc-5m` (BTC-USDT perp on Binance, 5m bars, May 2025, buy and hold of
-`ohlcv.close`) or `--sample nvda-1h` (NVDA-USDT perp, 1h, July 2026).
-
-**With Aperiodic data (optional).** The dataset that fills these inputs is `ohlcv`: its close gives a buy-and-hold benchmark for any perp on Binance, OKX or Hyperliquid. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+Use your own data with `--input file.parquet` (or `.csv`) and columns `time` + `ret`, or
+`--equity-col equity`, or `--price-col close`. Optionally, try Aperiodic's free no-key samples
+(this repository is published by Aperiodic): `--source aperiodic --sample btc-5m` (Binance
+BTC-USDT perp, 5m, May 2025, `ohlcv.close`) or `--sample nvda-1h` (NVDA-USDT perp, 1h, July 2026);
+`aperiodic-data` loads `ohlcv` for other perps.
 
 ## Procedure
 
@@ -90,10 +85,10 @@ it on Aperiodic's free sample (no key, no signup; this repository is published b
 - **CAGR in quantstats and empyrical counts observations** (years = n / periods). Wrong periods,
   or missing bars, give a wrong CAGR. The script takes the years from the dates when the rows do
   not fill them, warns, and prints what quantstats' `cagr()` would give. In your own code, reindex
-  to the full calendar with 0 where the strategy was flat. NaN rows do not help quantstats 0.0.86
-  (its `count()` skips them); empyrical 0.7.3 counts them (`len`).
-- **empyrical's `risk_free` is per period.** Passing an annual 0.04 to daily returns gave a
-  Sharpe of -37.2 instead of 1.09. quantstats' `rf` is annual.
+  to the full calendar with 0 where the strategy was flat (quantstats' `count()` skips NaNs while
+  empyrical's `len()` counts them).
+- **empyrical's `risk_free` is per period**, while quantstats' `rf` is annual. Passing an annual
+  rate directly to empyrical subtracts the full year's rate from every single bar.
 - **Sortino uses the downside deviation over all periods**, sqrt(mean(min(r - MAR, 0)^2)). The
   standard deviation of the losing days only gave 2.07 instead of 1.78 on the same series.
 - **sqrt-of-time assumes no autocorrelation.** Monthly returns with AR(1) rho = 0.2 scale to a

@@ -28,11 +28,10 @@ Inputs: the feature code (files or a folder; `.py` and `.ipynb`; pandas and pola
 dynamic test the feature function plus a table it runs on, with a `time` column (bar OPEN, UTC) and
 whatever columns the function reads. A panel (one row per time and asset) needs `--key asset`.
 
-Use your own data: pass `--input file.parquet` with `time` and your columns, and
-`--feature features.py:make_features`. Or try it on Aperiodic's free sample (no key, no signup;
-this repository is published by Aperiodic): `--source aperiodic --sample btc-5m --dataset flow`.
-
-**With Aperiodic data (optional).** Every metrics dataset is left-labelled (`time` is the bar's open), so a feature built from one is known at `time + interval`; join and trade on that. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+Use your own data with `--input file.parquet --feature features.py:make_features`. Optionally, try
+Aperiodic's free no-key BTC-USDT 5m sample (this repository is published by Aperiodic):
+`--source aperiodic --sample btc-5m --dataset flow`. Aperiodic metrics datasets are left-labelled
+(`time` = bar open, known at `time + interval`); `aperiodic-data` loads them.
 
 ## Procedure
 

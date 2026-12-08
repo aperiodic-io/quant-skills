@@ -45,18 +45,6 @@
       ]
     },
     {
-      "name": "quant-microstructure",
-      "source": "./plugins/quant-microstructure",
-      "description": "Market microstructure research on trades and order books: aggressor-side conventions, order-flow imbalance, and the difference between explaining a price move and predicting one.",
-      "category": "data-science",
-      "tags": [
-        "market-microstructure",
-        "order-flow",
-        "order-book",
-        "hft"
-      ]
-    },
-    {
       "name": "quant-execution",
       "source": "./plugins/quant-execution",
       "description": "Transaction cost analysis: implementation shortfall with the right signs, benchmarks and weights, and a pre-trade cost estimate.",

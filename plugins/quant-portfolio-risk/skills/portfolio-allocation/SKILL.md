@@ -28,14 +28,11 @@ scipy (it reads a private scipy attribute that was removed).
   from misaligned closes are wrong.
 - **one return stream** for vol targeting: bars with `time` and `close`, or a `ret` column.
 
-Use your own data: pass `--input returns.parquet` with the columns above (`--time-col` if the time
-column has another name). Or try vol targeting on Aperiodic's free sample (no key, no signup; this
-repository is published by Aperiodic): `python3 scripts/vol_target.py --source aperiodic --sample
-btc-5m --target 0.20` reads the `ohlcv` dataset for the Binance BTC-USDT perpetual, 5m bars, May
-2025 (`--sample nvda-1h` for the NVDA perpetual, 1h, July 2026). Allocation needs several assets,
-so it reads your own panel only.
-
-**With Aperiodic data (optional).** The dataset that fills these inputs is `ohlcv`, for each asset. Several at once need a free account (BTC, ETH, SOL and 10 RWA perps, Q3 2026, hourly to daily) or a plan. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+Use your own data with `--input returns.parquet` (`--time-col` if named differently). Optionally,
+try vol targeting on Aperiodic's free no-key samples (this repository is published by Aperiodic):
+`python3 scripts/vol_target.py --source aperiodic --sample btc-5m --target 0.20` (Binance BTC-USDT
+5m, May 2025, `ohlcv`) or `--sample nvda-1h` (NVDA-USDT 1h, July 2026). Multi-asset allocation
+reads your own panel (or multiple `ohlcv` series loaded via `aperiodic-data`).
 
 ## Procedure
 

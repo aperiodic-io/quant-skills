@@ -92,6 +92,8 @@ def _adf_no_trend(x: np.ndarray, maxlag: int | None, autolag: str | None) -> flo
         z2 = R[:K, K] ** 2
         tail = np.append(np.cumsum(z2[::-1])[::-1], 0.0)  # tail[j] = sum of z2[j:]
         ssr = tail[1:] + R[K, K] ** 2                     # ssr[k-1]: the first k columns
+        if not (ssr > 0).all():
+            return None
         k = np.arange(1, K + 1)
         llf = -n / 2 * np.log(2 * np.pi) - n / 2 * np.log(ssr / n) - n / 2
         pen = {"aic": 2.0 * k, "bic": np.log(n) * k}.get(autolag.lower())
@@ -190,7 +192,9 @@ def johansen(Y: np.ndarray, det_order: int = 0, k_ar_diff: int = 1, alpha: float
     rank = 0
     while rank < len(trace) and trace[rank] > cv[rank]:
         rank += 1
-    vec = r.evec[:, 0] / r.evec[0, 0]
+    v0 = r.evec[:, 0]
+    denom = v0[0] if abs(v0[0]) > 1e-12 else v0[int(np.argmax(np.abs(v0)))]
+    vec = v0 / denom if abs(denom) > 1e-12 else v0
     return {"trace": trace.tolist(), "crit": cv.tolist(), "rank": int(rank),
             "first_vector_normalised": vec.tolist()}
 

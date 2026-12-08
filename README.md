@@ -7,18 +7,18 @@
 
 [![ci](https://github.com/aperiodic-io/quant-skills/actions/workflows/ci.yml/badge.svg)](https://github.com/aperiodic-io/quant-skills/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Agent Skills](https://img.shields.io/badge/Agent%20Skills-12-e8571d.svg)](https://agentskills.io)
+[![Agent Skills](https://img.shields.io/badge/Agent%20Skills-11-e8571d.svg)](https://agentskills.io)
 [![Claude Code](https://img.shields.io/badge/Claude%20Code-plugin%20marketplace-141414.svg)](#install)
 
 **Quant research skills for coding agents.** Ask a coding agent for the Sharpe ratio of 5-minute
 crypto returns and it may annualise with 252 trading days. Ask it to backtest a signal and it may
-fill each trade on the bar that produced the signal. Ask whether order flow predicts returns and it
-may report a same-bar fit as a forecast. These 12 skills stop mistakes like these.
+fill each trade on the bar that produced the signal. Ask whether a signal predicts returns and it
+may report a same-bar correlation as a forecast. These 11 skills stop mistakes like these.
 
 Claude Code, Codex, Cursor, Gemini CLI and other agents load them on their own when you ask them to
-check a backtest, compute a Sharpe ratio, validate a model, work with perp funding, test a pair or
-measure order flow. Each one targets a mistake that costs quants money, ships scripts that give the
-exact number, and has a test that reproduces a known answer. They run offline, on your own data.
+check a backtest, compute a Sharpe ratio, validate a model, evaluate a signal, work with perp
+funding or test a pair. Each one targets a mistake that costs quants money, ships scripts that give
+the exact number, and has a test that reproduces a known answer. They run offline, on your own data.
 
 The skills carry three kinds of things an agent cannot reliably bring on its own: the rules of each
 venue as they are today (funding intervals that change, which price funding is paid on), what a
@@ -78,7 +78,7 @@ pip install -r requirements.txt
 python3 plugins/quant-foundations/skills/backtest-audit/scripts/audit_backtest.py --demo
 ```
 
-## Three mistakes they catch
+## Two mistakes they catch
 
 Each picture is drawn from the free sample by the skill's own code, and the scripts in
 [`docs/media`](docs/media) rebuild them.
@@ -97,18 +97,6 @@ fills the same trades at the next bar's open and books the funding they paid: th
 88% once a 5 bp fee and the spread are added. The whole edge was the timing; with it gone, nothing
 is left to pay for 4,098 fills.
 
-**[`order-flow-imbalance`](plugins/quant-microstructure/skills/order-flow-imbalance/SKILL.md):
-a same-bar fit read as a forecast.**
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/media/ofi-same-vs-next-dark.png">
-  <img src="docs/media/ofi-same-vs-next-light.png" width="800" alt="Average five-minute return by taker imbalance, in 20 groups of bars. The same bar's return rises from about -10 to +11 basis points as imbalance goes from selling to buying, R squared 0.3348. The next bar's return stays flat near zero, R squared 0.0001.">
-</picture>
-
-When takers buy more than they sell, the price rises in that same bar. In the next bar the
-effect is gone: taker imbalance explains a third of its own bar's return and almost none of the
-next one's. The skill keeps the two apart and tests only the second as a forecast.
-
 **[`performance-metrics`](plugins/quant-foundations/skills/performance-metrics/SKILL.md): 252
 trading days on a market that never closes.**
 
@@ -123,7 +111,7 @@ with the 105,120 five-minute bars of a 365-day year. The 95% interval of the rig
 
 ## The skills
 
-Seven plugins in three layers. **Foundations** is for anyone who backtests. Each **domain plugin**
+Six plugins in three layers. **Foundations** is for anyone who backtests. Each **domain plugin**
 adds one field's methods and brings Foundations with it. The **data connector** is optional.
 
 | You work on | Install |
@@ -131,7 +119,6 @@ adds one field's methods and brings Foundations with it. The **data connector** 
 | Any backtest or research | `quant-foundations` |
 | Crypto perps, funding, basis | `quant-crypto-perps` |
 | Pairs and statistical arbitrage | `quant-stat-arb` |
-| Order flow and HFT research | `quant-microstructure` |
 | Execution and transaction costs | `quant-execution` |
 | Sizing and allocation | `quant-portfolio-risk` |
 | Aperiodic's data, optionally | `aperiodic-data` |
@@ -164,12 +151,6 @@ Each one installs Foundations with it.
 | Skill | What it catches |
 |---|---|
 | [`pairs-mean-reversion`](plugins/quant-stat-arb/skills/pairs-mean-reversion/SKILL.md) | ADF critical values on cointegration residuals, a full-sample hedge ratio, half-lives that come out too short |
-
-**Microstructure** · `/plugin install quant-microstructure@quant-skills`
-
-| Skill | What it catches |
-|---|---|
-| [`order-flow-imbalance`](plugins/quant-microstructure/skills/order-flow-imbalance/SKILL.md) | Binance's `isBuyerMaker` read backwards, a same-bar R² reported as prediction |
 
 **Execution** · `/plugin install quant-execution@quant-skills`
 
@@ -209,7 +190,6 @@ Skills grouped by the job you are doing. A skill can serve more than one.
 
 **Find and test signals.** Test whether a signal predicts, for how long, and whether the best of many tries is real. Aperiodic's data and notebooks for it: [aperiodic.io/use-cases/find-new-alpha](https://aperiodic.io/use-cases/find-new-alpha?utm_source=github&utm_medium=readme&utm_campaign=quant-skills).
 
-- [`order-flow-imbalance`](plugins/quant-microstructure/skills/order-flow-imbalance/SKILL.md): "Compute order-flow imbalance from these trades and test whether it predicts the next bar."
 - [`pairs-mean-reversion`](plugins/quant-stat-arb/skills/pairs-mean-reversion/SKILL.md): "Are these two perps cointegrated, and what is the spread's half-life?"
 - [`signal-evaluation`](plugins/quant-foundations/skills/signal-evaluation/SKILL.md): "Does this order-flow signal predict returns, and for how many bars?"
 - [`lookahead-audit`](plugins/quant-foundations/skills/lookahead-audit/SKILL.md): "Check these features for look-ahead before I backtest them."
@@ -237,7 +217,7 @@ Skills grouped by the job you are doing. A skill can serve more than one.
 
 Every script reads a Parquet or CSV file with `--input`, and each SKILL.md lists the columns it
 needs: bars with a `time` column (the bar's open, in UTC), trades and quotes with `ts_event`,
-funding with the venue's rate, returns, positions or fills. Nothing in the six analysis plugins
+funding with the venue's rate, returns, positions or fills. Nothing in the five analysis plugins
 touches the network on its own. Loaders for other data sources are welcome as pull requests.
 
 To try a skill before pointing it at your own files, every data skill can run on a free sample with

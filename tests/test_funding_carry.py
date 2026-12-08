@@ -289,7 +289,7 @@ def test_missing_settlement_is_flagged_when_the_interval_is_inferred(tmp_path):
     df, notes = carry.load_settlements(str(f), "binance")
     assert set(df["interval_h"]) == {8.0}
     _, r = carry.ledger(df, "short", notional=1.0)
-    assert r["gaps_longer_than_interval"] == 1 and r["hours_covered"] == 30 * 8
+    assert r["gaps_longer_than_interval"] == 1 and r["hours_covered"] == 29 * 8
 
 
 def test_okx_json_uses_the_realized_rate_and_string_epochs(tmp_path):
@@ -424,7 +424,7 @@ def test_special_rate_rows_are_reported_and_carry_shown_without_them(tmp_path, c
     assert r["side_return_ex_special"] == pytest.approx(-8e-4)
     assert r["side_return_on_notional"] == pytest.approx(-8e-4 + 0.002)
     assert carry.main(["ledger", "--input", str(f), "--side", "long", "--notional", "1"]) == 0
-    assert "Without them the long earned -0.0800%" in capsys.readouterr().out
+    assert "Without them the long paid 0.0800%" in capsys.readouterr().out
 
 
 def test_no_update_counts_are_the_direct_count():
