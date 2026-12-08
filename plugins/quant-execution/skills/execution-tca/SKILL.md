@@ -32,14 +32,11 @@ the errors live.
   bars (`time`, `mid` or `close`, optional `vwap` and `volume`) with `--interval`; optional market
   trades (`ts`, `price`, `size`) for an exact interval VWAP and participation.
 
-Use your own data: pass `--fills fills.csv --orders orders.csv` and `--quotes quotes.parquet` (or
-`--input bars.parquet --interval 1m`). Or try it on Aperiodic's free sample (no key, no signup;
-this repository is published by Aperiodic): `python3 scripts/tca.py analyse --demo --source
-aperiodic --sample btc-5m` simulates a TWAP buy and a partly filled sell on the Binance BTC-USDT
-perpetual, 5m bars, May 2025, priced from the `l1_price`, `vwap` and `ohlcv` datasets. Aperiodic's
-`vwap` for the 2025-05-01 00:00 bar equals the VWAP of Binance's own aggTrades to 3.1e-15.
-
-**With Aperiodic data (optional).** The datasets that fill these inputs: `l1_price` for the arrival mid, `vtwap` for VWAP and TWAP benchmarks, and `slippage`, `l1_liquidity` and `impact` for the pre-trade estimate. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+Use your own data with `--fills fills.csv --orders orders.csv` and `--quotes quotes.parquet` (or
+`--input bars.parquet --interval 1m`). Optionally, try Aperiodic's free no-key BTC-USDT 5m sample
+(May 2025; this repository is published by Aperiodic): `python3 scripts/tca.py analyse --demo
+--source aperiodic --sample btc-5m` (uses `l1_price`, `vwap` and `ohlcv`). For other perps,
+`aperiodic-data` loads `l1_price`, `vtwap`, `slippage`, `l1_liquidity` and `impact`.
 
 ## Procedure
 
@@ -119,7 +116,6 @@ perpetual, 5m bars, May 2025, priced from the `l1_price`, `vwap` and `ohlcv` dat
 ## Then
 
 - `market-data-hygiene`: clocks, duplicate fills, fee currencies and contract units before TCA.
-- `order-flow-imbalance`: what the market's own flow did to the price while you traded.
 - `performance-metrics` and `backtest-audit`: when realised costs feed a backtest's cost model.
 
 ## Sources

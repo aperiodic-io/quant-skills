@@ -88,17 +88,22 @@ def _match_settlements(known_at: pd.Series, funding: pd.DataFrame, interval: str
 def ledger(bars: pd.DataFrame, target, *, interval: str, execution: str = "next-open",
            sizing: str = "units", capital: float | None = None, fee_bps: float = 0.0,
            half_spread_bps=0.0, slippage_bps: float = 0.0, funding: pd.DataFrame | None = None,
-           inverse: bool = False, contract_value: float = 1.0, time_col: str = "time") -> pd.DataFrame:
+           inverse: bool = False, contract_value: float = 1.0, time_col: str = "time",
+           positions_are: str = "targets") -> pd.DataFrame:
     """One row per bar: position held in the bar, the fill at its start, costs, funding, PnL.
 
     target: array-like aligned with `bars`, the position decided at the end of each bar
     (units or contracts for sizing="units"; a weight of capital otherwise). NaN means flat.
+    positions_are: "targets" (decided at bar end, shifted into the next bar) or "held" (already
+    the position held inside each bar, including bar 0).
     half_spread_bps: a number, or an array aligned with bars (read from the bar before a fill).
     """
     if execution not in EXECUTIONS:
         raise ValueError(f"execution must be one of {EXECUTIONS}")
     if sizing not in SIZINGS:
         raise ValueError(f"sizing must be one of {SIZINGS}")
+    if positions_are not in ("targets", "held"):
+        raise ValueError("positions_are must be 'targets' or 'held'")
     if sizing != "units" and not capital:
         raise ValueError(f"sizing '{sizing}' needs --capital (the account size the weights refer to)")
     for col in ("open", "high", "low", "close"):
@@ -109,10 +114,10 @@ def ledger(bars: pd.DataFrame, target, *, interval: str, execution: str = "next-
         raise ValueError("no bars to recompute (empty input after filtering)")
     o = bars["open"].to_numpy(float)
     c = bars["close"].to_numpy(float)
-    bad = ~np.isfinite(o) | ~np.isfinite(c)
+    bad = ~np.isfinite(o) | ~np.isfinite(c) | (o <= 0) | (c <= 0)
     if bad.any():
-        raise ValueError(f"{int(bad.sum())} bar(s) have no open or close (first at row "
-                         f"{int(np.argmax(bad))}); fill or drop them before recomputing")
+        raise ValueError(f"{int(bad.sum())} bar(s) have missing or non-positive open/close (first at row "
+                         f"{int(np.argmax(bad))}); fix the data before recomputing")
     tgt = np.nan_to_num(np.asarray(target, float), nan=0.0)
     if len(tgt) != n:
         raise ValueError(f"target has {len(tgt)} rows, bars have {n}; align them on time first")
@@ -123,8 +128,10 @@ def ledger(bars: pd.DataFrame, target, *, interval: str, execution: str = "next-
     # effective target at the START of each bar, and the price it fills at
     eff = np.zeros(n)
     fill_px = o.copy()
-    if execution == "signal-open":
+    if positions_are == "held" or execution == "signal-open":
         eff[:] = tgt
+        if positions_are == "held" and execution == "same-close":
+            fill_px[1:] = c[:-1]
     else:
         eff[1:] = tgt[:-1]
         if execution == "same-close":
@@ -172,6 +179,8 @@ def ledger(bars: pd.DataFrame, target, *, interval: str, execution: str = "next-
         gap = value_change(q_prev, c[k - 1], F) if k > 0 else 0.0
         if sizing == "units":
             q = eff[k]
+        elif sizing == "compound" and equity + gap <= 0.0:
+            q = 0.0  # account exhausted: close out rather than keep holding on negative equity
         elif eff[k] != w_prev or (k == 0 and eff[k] != 0):
             # compounding on an account that is gone opens nothing (not a reversed position)
             base = capital if sizing == "fixed-notional" else max(equity + gap, 0.0)
@@ -386,8 +395,6 @@ def load_inputs(args) -> tuple[pd.DataFrame, np.ndarray, pd.DataFrame | None, np
     if args.pos_col not in bars.columns:
         raise SystemExit(f"no position column '{args.pos_col}'; pass --positions FILE or --pos-col")
     target = bars[args.pos_col].to_numpy(float)
-    if args.positions_are == "held":
-        target = np.concatenate([target[1:], [np.nan]])  # held in t+1 = decided at end of t
     if args.spread_col:
         _need(bars, [args.spread_col], "the bars", "pass --spread-col with the bars' spread column (bp)")
         hs = bars[args.spread_col].to_numpy(float) / 2
@@ -418,7 +425,8 @@ def ledger_from_args(args, bars, target, funding, hs, execution=None) -> pd.Data
         return ledger(bars, target, interval=args.interval, execution=ex, sizing=args.sizing,
                       capital=args.capital, fee_bps=args.fee_bps, half_spread_bps=hs,
                       slippage_bps=args.slippage_bps, funding=funding, inverse=args.inverse,
-                      contract_value=args.contract_value)
+                      contract_value=args.contract_value,
+                      positions_are=getattr(args, "positions_are", "targets"))
     except ValueError as exc:  # a message that says what to fix, not a traceback
         raise SystemExit(str(exc)) from None
 
@@ -466,7 +474,7 @@ def main(argv=None) -> int:
         _, info = cs.cost_curve(bars, target, interval=args.interval, costs_bps=[],
                                 sizing=args.sizing, capital=args.capital, funding=funding,
                                 execution=s["execution"], inverse=args.inverse,
-                                contract_value=args.contract_value)
+                                contract_value=args.contract_value, positions_are=args.positions_are)
         for k in ("breakeven_cost_bps_per_side", "breakeven_cost_bps_per_side_before_funding"):
             s[k] = info[k]
     print(markdown(s, prov))

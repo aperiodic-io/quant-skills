@@ -16,13 +16,9 @@ metadata:
 
 # Signal evaluation
 
-Answers "does this predict returns, how strongly, at which horizon, and for how long" before
-anyone builds a strategy on it. Two mistakes make weak signals look strong, and the model makes
-both without help: it correlates a feature with the return of the same bar the feature was
-measured over (that is explanation, and it is large for anything built from trades), and it
-quotes ordinary t-stats on overlapping multi-bar returns (inflated by roughly the square root of
-the horizon when the signal is persistent). `ic_decay.py` keeps the contemporaneous and the
-predictive numbers in separate tables and uses standard errors that respect the overlap.
+Tests whether a signal predicts returns, how strongly, and over what horizon before building a
+strategy on it. `ic_decay.py` separates contemporaneous same-bar correlation from forward predictive
+IC and uses overlap-robust (HAC) standard errors across multi-bar horizons.
 
 ## Data
 
@@ -126,7 +122,6 @@ Binance, 5m, May 2025; the close is fetched from `ohlcv`).
 - `lookahead-audit`: the feature's own code (full-sample scalers, centred windows, `shift(-k)`).
 - `overfitting-control`: when several signals, horizons or parameters were tried.
 - `backtest-audit`: once a rule is built on the signal, with fees, spread and funding.
-- `order-flow-imbalance`: for OFI from trades or quotes, side conventions and latency.
 - `performance-metrics`: for the strategy's returns, annualised for 24/7 markets.
 
 ## Sources

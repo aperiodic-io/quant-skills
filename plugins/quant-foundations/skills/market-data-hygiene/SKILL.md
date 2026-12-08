@@ -16,10 +16,10 @@ metadata:
 
 # Market data hygiene
 
-Most wrong quant results start in the data, not the model: a bar read as if stamped at its close,
-an hourly value joined onto 5-minute bars an hour early, contracts summed as coins, a missing
-funding print counted as zero carry. This skill checks a file, says what is wrong with counts and
-examples, and gives the correct way to resample and join. It flags; it does not silently fix.
+Validates raw market data before analysis and enforces point-in-time resampling and joins: catches
+right-labelled bars read as opens, coarser bars joined early, contract-vs-base unit mismatches, and
+missing funding prints treated as zero. Flags issues with counts and examples rather than silently
+patching them.
 
 ## Data
 
@@ -32,12 +32,11 @@ Inputs, in the canonical schema (extra columns are kept):
 | trades | `ts_event`, `trade_id`, `price`, `size` (base units), `side` (taker: buy, sell, unknown); optional `ts_recv` |
 | quotes | `ts_event`, `bid_px`, `bid_sz`, `ask_px`, `ask_sz`; optional `ts_recv` |
 
-Use your own data: pass `--input file.parquet` (or `.csv`) with the columns above; `--time-col`
-names another time column. Or try it on Aperiodic's free sample (no key, no signup; this
-repository is published by Aperiodic): `--source aperiodic --sample btc-5m --dataset ohlcv`, or
-`--sample nvda-1h --dataset funding`.
-
-**With Aperiodic data (optional).** Aperiodic's conventions to check against: left-labelled bars, float32 volume and funding columns, OKX raw trade sizes in contracts, and `funding_rate_update_frequency` of 0 when the rate did not change in a bar. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+Use your own data with `--input file.parquet` (or `.csv`, `--time-col` for another time column).
+Optionally, try Aperiodic's free no-key samples (this repository is published by Aperiodic):
+`--source aperiodic --sample btc-5m --dataset ohlcv` or `--sample nvda-1h --dataset funding`.
+Aperiodic conventions: left-labelled bars, float32 volume/funding, OKX raw trade sizes in
+contracts, and `funding_rate_update_frequency = 0` when unchanged; `aperiodic-data` loads them.
 
 ## Procedure
 

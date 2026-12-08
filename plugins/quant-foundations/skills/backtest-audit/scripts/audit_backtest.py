@@ -87,7 +87,8 @@ def _divisor(net, cap: float, sizing: str) -> np.ndarray:
     """What each bar's PnL is a fraction of: equity before the bar (compound) or the capital."""
     net = np.asarray(net, float)
     if sizing == "compound":
-        return np.maximum(cap + np.concatenate([[0.0], np.cumsum(net)[:-1]]), 1e-300)
+        prev = cap + np.concatenate([[0.0], np.cumsum(net)[:-1]])
+        return np.where(prev > 0, prev, np.nan)
     return np.full(len(net), float(cap))
 
 
@@ -210,7 +211,7 @@ def c5_funding(args, led, user, funding, cap):
         if user is not None and "funding" in user and user["funding"].abs().sum() > 0:
             return WARN, "the backtest books funding but no settled series was given to verify it"
         end = qsio.bar_close(led["time"], args.interval)
-        at8 = (end.dt.hour % 8 == 0) & (end.dt.minute == 0) & (led["position"] != 0)
+        at8 = (end.dt.hour % 8 == 0) & (end.dt.minute == 0) & (end.dt.second == 0) & (led["position"] != 0)
         if not at8.any():
             return WARN, "no funding series given; no position is held at 00, 08 or 16 UTC"
         return FAIL, (f"perp held across {int(at8.sum())} standard settlement times (00, 08, 16 UTC) "
@@ -287,6 +288,9 @@ def c5_funding(args, led, user, funding, cap):
     if not math.isnan(n_short) and n_short > 0.8 and (math.isnan(s_long) or s_long > 0.8):
         return FAIL, "wrong funding sign for shorts: shorts pay when the rate is positive (they " \
                      "should receive). " + ev
+    if not math.isnan(n_long) and n_long > 0.8 and (math.isnan(s_short) or s_short > 0.8):
+        return FAIL, "wrong funding sign for longs: longs receive when the rate is positive (they " \
+                     "should pay). " + ev
     if np.nanmin([n_long, n_short]) > 0.8:
         return FAIL, "funding sign flipped on every settlement (positive rate means longs pay). " + ev
     if np.nanmin([s_long, s_short]) > 0.8:
@@ -340,14 +344,18 @@ def c7_capacity(args, bars, led):
     elif "volume" in bars:
         vol = bars["volume"] * bars["close"]
     if vol is not None:
-        part = (led["traded_notional"] / vol.shift(1).replace(0, np.nan)).loc[fills.index]
-        mx, med = float(part.max()), float(part.median())
-        notes.append(f"participation (fill notional / previous bar's notional volume): median "
-                     f"{med:.4%}, max {mx:.4%}")
-        if mx > args.max_participation:
-            status = WARN
-            notes.append(f"above {args.max_participation:.2%}: price impact for size is not in the "
-                         "costs; estimate it (execution-tca)")
+        part = (led["traded_notional"] / vol.shift(1).replace(0, np.nan)).loc[fills.index].dropna()
+        if part.empty:
+            status = WARN if status == PASS else status
+            notes.append("no previous-bar volume available for fills: capacity not checked")
+        else:
+            mx, med = float(part.max()), float(part.median())
+            notes.append(f"participation (fill notional / previous bar's notional volume): median "
+                         f"{med:.4%}, max {mx:.4%}")
+            if mx > args.max_participation:
+                status = WARN
+                notes.append(f"above {args.max_participation:.2%}: price impact for size is not in the "
+                             "costs; estimate it (execution-tca)")
     else:
         status = WARN if status == PASS else status
         notes.append("no volume column: capacity not checked")
@@ -357,21 +365,28 @@ def c7_capacity(args, bars, led):
 
 
 def c8_accounting(args, V, user, matched, cap):
-    led = V["next-open"]["ledger"]
+    main_ex = "same-close" if args.same_bar else "next-open"
+    led = V[main_ex]["ledger"]
     desc = (f"{args.sizing} sizing" + (" (weights of a fixed capital)" if args.sizing == "fixed-notional" else "")
             + (", inverse contract: PnL in coin" if args.inverse else ", linear: PnL in quote currency"))
     if user is None:
         return PASS, desc + "; no backtest output to reconcile"
     m = V[matched]["ledger"]
-    total = (lambda r: float(np.prod(1 + np.asarray(r)) - 1)) if args.sizing == "compound" else \
-        (lambda r: float(np.sum(r)))
+    if args.sizing == "compound":
+        def total(r):
+            a = np.asarray(r, float)
+            a = a[np.isfinite(a)]
+            return float(np.prod(1 + a) - 1) if len(a) else 0.0
+    else:
+        def total(r):
+            return float(np.nansum(r))
     un, ou = total(user["net"]), total(ours(led, "net_pnl", args, cap))
-    parts = dict(timing=float(ours(m, "gross_pnl", args, cap).sum() - ours(led, "gross_pnl", args, cap).sum()))
+    parts = dict(timing=float(np.nansum(ours(m, "gross_pnl", args, cap)) - np.nansum(ours(led, "gross_pnl", args, cap))))
     if "fee" in user:
-        cost = sum(ours(m, k, args, cap).sum() for k in ("fee", "spread_cost", "slippage_cost"))
-        parts["costs"] = float(cost - user["fee"].sum())
+        cost = sum(float(np.nansum(ours(m, k, args, cap))) for k in ("fee", "spread_cost", "slippage_cost"))
+        parts["costs"] = float(cost - np.nansum(user["fee"]))
     if "funding" in user:
-        parts["funding"] = float(user["funding"].sum() - ours(m, "funding", args, cap).sum())
+        parts["funding"] = float(np.nansum(user["funding"]) - np.nansum(ours(m, "funding", args, cap)))
     ev = (f"{desc}; backtest total return {un:.2%} vs recomputed {ou:.2%}; per-bar sums of the gap by "
           "source: " + ", ".join(f"{k} {v:+.2%}" for k, v in parts.items()))
     return (PASS if abs(un - ou) <= 0.01 * max(abs(ou), 1e-4) else WARN), ev
@@ -418,7 +433,7 @@ def c11_oos(args, led):
         ins, oos = r[led["time"] < cut], r[led["time"] >= cut]
         a, b = rp.sharpe(ins, iv), rp.sharpe(oos, iv)
         ev = f"net Sharpe in sample {rp.fmt(a)}, out of sample {rp.fmt(b)} (from {args.oos_start})"
-        bad = math.isnan(b) or b < 0.5 * a or (a > 0) != (b > 0)
+        bad = math.isnan(a) or math.isnan(b) or a <= 0 or b <= 0 or b < 0.5 * a
         return (WARN if bad else PASS), ev
     half = len(r) // 2
     a, b = rp.sharpe(r.iloc[:half], iv), rp.sharpe(r.iloc[half:], iv)
@@ -450,18 +465,19 @@ def c12_data(args, bars):
 
 # ----------------------------------------------------------------------------- the audit
 def audit(args, bars, target, funding, hs, prov, user=None) -> dict:
+    pos_are = getattr(args, "positions_are", "targets")
     V = {}
     for ex in rp.EXECUTIONS:
         led = rp.ledger(bars, target, interval=args.interval, execution=ex, sizing=args.sizing,
                         capital=args.capital, fee_bps=args.fee_bps, half_spread_bps=hs,
                         slippage_bps=args.slippage_bps, funding=funding, inverse=args.inverse,
-                        contract_value=args.contract_value)
+                        contract_value=args.contract_value, positions_are=pos_are)
         V[ex] = dict(ledger=led, summary=rp.summarize(led, args.capital))
     main_ex = "same-close" if args.same_bar else "next-open"
     led, s = V[main_ex]["ledger"], V[main_ex]["summary"]
     delayed = rp.ledger(bars, np.concatenate([[0.0], np.nan_to_num(target)[:-1]]), interval=args.interval,
                         sizing=args.sizing, capital=args.capital, funding=funding,
-                        inverse=args.inverse, contract_value=args.contract_value)
+                        inverse=args.inverse, contract_value=args.contract_value, positions_are=pos_are)
     delayed_sharpe = rp.summarize(delayed, args.capital)["sharpe_gross"]
     pos_symbols = rp.traded_symbols(args)
     considered = rp.traded_symbols(args, held=False) if args.positions else None
@@ -475,7 +491,7 @@ def audit(args, bars, target, funding, hs, prov, user=None) -> dict:
     curve, info = cs.cost_curve(bars, target, interval=args.interval, costs_bps=args.costs,
                                 sizing=args.sizing, capital=args.capital, funding=funding,
                                 execution=main_ex, inverse=args.inverse,
-                                contract_value=args.contract_value)
+                                contract_value=args.contract_value, positions_are=pos_are)
     checks = [c1[:2], c2_lookahead(args), c3_universe(args, pos_symbols, t.iloc[0], t.iloc[-1], considered),
               c4_costs(args, mled, U, info["breakeven_cost_bps_per_side"], cap), c5_funding(args, mled, U, funding, cap), c6[:2],
               c7_capacity(args, bars, led), c8_accounting(args, V, U, matched, cap),

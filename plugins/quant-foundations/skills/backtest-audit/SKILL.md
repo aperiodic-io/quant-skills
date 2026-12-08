@@ -16,19 +16,16 @@ metadata:
 
 # Backtest audit
 
-Every strategy result goes through here before it is reported. The model can write a backtest;
-what it gets wrong is the plumbing that decides whether the number is real: a position that earns
-the return of the bar that produced its signal, fees charged on PnL instead of traded notional,
-funding left out or given the wrong sign for shorts, a liquidation the close never showed. The
-scripts recompute the PnL independently from the target positions, compare it with the
-backtest's own output line by line, and say which of the twelve checks fail and why. Analysis
-only: nothing here places an order or says what to trade.
+Run every strategy result through here before reporting it. The scripts recompute PnL independently
+from target positions, reconcile against the backtest's own output bar by bar, and flag which of
+twelve checks fail: fill timing (earning the signal bar's return), fees on PnL instead of traded
+notional, missing or sign-flipped funding, intrabar liquidations hidden by the close, and
+survivorship. Analysis only: nothing here places an order or recommends a trade.
 
 ## Data
 
-The audit needs the bars, the **target position the strategy decided at the end of each bar**
-(the series before any `.shift(1)`), and ideally the backtest's own per-bar output so the two can
-be reconciled.
+Provide bars, the **target position decided at the end of each bar** (before any `.shift(1)`), and
+ideally the backtest's own per-bar output for reconciliation.
 
 | Input | Columns | Notes |
 |---|---|---|
@@ -38,13 +35,12 @@ be reconciled.
 | settled funding (`--funding`) | `settle_ts`, `rate` | optional `mark`; or `--funding-bars` with running estimates (the last estimate, in the bar that ENDS at the settlement, is close to but not always equal to the settled rate) |
 | universe (`--universe`) | `symbol`, `listed`, `delisted` | for survivorship |
 
-Use your own data: pass `--input bars.parquet --positions targets.csv --results backtest.csv`
-with the columns above. Or try it on Aperiodic's free sample (no key, no signup; this repository
-is published by Aperiodic): `python scripts/audit_backtest.py --demo` runs the whole audit on the
-BTC-USDT perp, Binance, 5m, May 2025 (`ohlcv`, `flow`, `l1_liquidity`, `funding`,
-`derivative_price`). `--source aperiodic --sample btc-5m` loads the bars for any script.
-
-**With Aperiodic data (optional).** The datasets that fill these inputs: `ohlcv` for prices, `funding` for settlements (rebuild them with `funding-carry`), `derivative_price` for the mark price a liquidation uses, `l1_liquidity` for the quoted spread and `slippage` for what trades actually paid. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+Use your own data with `--input bars.parquet --positions targets.csv --results backtest.csv`.
+Optionally, try Aperiodic's free no-key BTC-USDT 5m sample (May 2025; this repository is published
+by Aperiodic): `python scripts/audit_backtest.py --demo` (uses `ohlcv`, `flow`, `l1_liquidity`,
+`funding`, `derivative_price`), or `--source aperiodic --sample btc-5m`. For other symbols,
+`aperiodic-data` loads `ohlcv`, `funding`, `derivative_price` (mark price), `l1_liquidity` and
+`slippage`.
 
 ## Procedure
 

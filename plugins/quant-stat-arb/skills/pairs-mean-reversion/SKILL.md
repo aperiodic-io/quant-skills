@@ -16,28 +16,22 @@ metadata:
 
 # Pairs and mean reversion
 
-Two prices that move together are not a trade until their spread is shown to be stationary, the
-hedge ratio is one you could have known at the time, and the reversion speed is not flattered by
-the estimator. An agent left alone reads ADF p-values off regression residuals, fits the hedge
-ratio on the whole sample and trades it in the same sample, and quotes an AR(1) half-life as if it
-were exact. Each of those turns noise into a pair. This skill does it the careful way.
+Tests pairs and baskets for cointegration with MacKinnon finite-sample critical values and
+Phillips-Ouliaris Pz, estimates trailing hedge ratios without look-ahead, applies Kendall's
+small-sample bias correction to OU/AR(1) half-lives, and backtests spreads with next-bar fills and
+two-leg costs.
 
 ## Data
 
-Prices of two or more instruments on the same bars: a time column (`time`, or `--time-col`) and
-one price column per instrument (the canonical `bars` table, one `close` per symbol, joined on
-`time`; or `mark_index`). Align on common bars with an inner join; never forward-fill a missing
-price into a cointegration test.
+Prices of two or more instruments on common bars: `time` (or `--time-col`) and one price column per
+instrument. Align on common bars with an inner join; never forward-fill missing prices into a
+cointegration test.
 
-Use your own data: pass `--input file.parquet` (or .csv) with a time column and the price columns
-you name with `--a`/`--b` or `--cols`. Or try it on Aperiodic's free sample (no key, no signup; this
-repository is published by Aperiodic): `--source aperiodic --sample btc-5m --dataset
-derivative_price --a last_price --b index_price`, the BTC-USDT perp's last price against its index
-(May 2025, 5m bars). That pair must cointegrate, so it is the positive control.
-
-The scripts are in this skill's `scripts/` folder.
-
-**With Aperiodic data (optional).** The datasets that fill these inputs: `ohlcv` or `derivative_price` for each leg. Several symbols at once need a free account (BTC, ETH, SOL and 10 RWA perps, Q3 2026, hourly to daily) or a plan. The `aperiodic-data` skill loads them (Python client, CLI or the MCP server) and says what each column means.
+Use your own data with `--input file.parquet` (or `.csv`) and `--a`/`--b` or `--cols`. Optionally,
+try Aperiodic's free no-key BTC-USDT 5m sample (May 2025; this repository is published by
+Aperiodic): `--source aperiodic --sample btc-5m --dataset derivative_price --a last_price --b
+index_price` (positive control: perp last vs index must cointegrate). For multi-symbol `ohlcv` or
+`derivative_price` series, use `aperiodic-data`.
 
 ## Procedure
 

@@ -80,9 +80,7 @@ def _mismatch(a: np.ndarray, b: np.ndarray, tol: float) -> np.ndarray:
         with np.errstate(invalid="ignore"):
             ne = np.array([x != y for x, y in zip(a, b)], dtype=bool) if len(a) else np.zeros(0, bool)
         return ~(na & nb) & ((na ^ nb) | (~na & ~nb & ne))
-    both_nan = np.isnan(a) & np.isnan(b)
-    diff = np.abs(a - b)
-    return ~both_nan & (np.isnan(a) ^ np.isnan(b) | (diff > tol * np.maximum(1.0, np.abs(b))))
+    return ~np.isclose(a, b, rtol=tol, atol=tol, equal_nan=True)
 
 
 def _wrap_polars(func):
@@ -124,12 +122,19 @@ def truncation_test(func, df: pd.DataFrame, *, time_col: str = "time", cuts: int
     rng = np.random.default_rng(seed)
     ks = np.unique(np.r_[rng.choice(cand, size=min(cuts, len(cand)), replace=False), cand[-1]])
     res = {c: {"cuts_failed": 0, "first_leak_row": None, "max_abs_diff": 0.0, "rows_back": [],
-              "share_back": []} for c in full.columns}
+              "share_back": [], "missing_in_part": False} for c in full.columns}
     for k in ks:
         part = _as_frame(func(df.iloc[: k + 1].copy()), df.index[: k + 1],
                          None if times is None else times.iloc[: k + 1])
         for c in full.columns:
             if c not in part.columns:
+                r = res[c]
+                r["cuts_failed"] += 1
+                r["first_leak_row"] = 0
+                r["max_abs_diff"] = float("nan")
+                r["rows_back"].append(int(k))
+                r["share_back"].append(1.0)
+                r["missing_in_part"] = True
                 continue
             a, b = part[c].to_numpy(), full[c].to_numpy()[: k + 1]
             bad = np.flatnonzero(_mismatch(a, b, tol))
@@ -150,6 +155,8 @@ def truncation_test(func, df: pd.DataFrame, *, time_col: str = "time", cuts: int
         leak = r["cuts_failed"] > 0
         if not leak:
             shape = "clean"
+        elif r["missing_in_part"]:
+            shape = "column disappears when future rows are cut (e.g. get_dummies or pivot on future categories)"
         elif np.median(r["share_back"]) > 0.5:
             shape = "the whole history changes: a full-sample statistic (mean/std, scaler, quantile bins, max)"
         else:

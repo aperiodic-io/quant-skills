@@ -38,6 +38,8 @@ def check(bars: pd.DataFrame, led: pd.DataFrame, capital: float, mmr: float = 0.
     high_col/low_col: the bar extremes to test (the mark price's, when the bars carry them)."""
     if not capital or capital <= 0:
         raise ValueError("liquidation needs --capital (the margin behind the position)")
+    if not (0.0 <= mmr < 1.0):
+        raise ValueError(f"mmr must be in [0, 1) as a decimal (e.g. 0.005 for 0.5%), got {mmr:g}")
     if led.attrs.get("inverse"):
         raise ValueError("liquidation_check handles linear contracts only")
     q = led["position"].to_numpy(float)
@@ -60,7 +62,7 @@ def check(bars: pd.DataFrame, led: pd.DataFrame, capital: float, mmr: float = 0.
         hit_close = held & np.where(q > 0, c <= p_liq, c >= p_liq)
         lev = np.where(held, np.abs(q) * F / E, 0.0)
         dist = np.where(held, np.abs(worst - p_liq) / F, np.nan)
-    hit |= held & (E <= 0)
+    hit |= (E <= 0) | (eq_end <= 0)
     out = dict(capital=capital, mmr=mmr, bars_held=int(held.sum()),
                extremes="mark" if (high_col, low_col) != ("high", "low") else "traded",
                max_leverage=float(np.nanmax(lev)) if held.any() else 0.0,
@@ -70,7 +72,7 @@ def check(bars: pd.DataFrame, led: pd.DataFrame, capital: float, mmr: float = 0.
     if hit.any():
         k = int(np.argmax(hit))
         out.update(first_bar=str(led["time"].iloc[k]), position=float(q[k]),
-                   equity_exhausted=bool(E[k] <= 0),
+                   equity_exhausted=bool(E[k] <= 0 or eq_end[k] <= 0 and not held[k]),
                    liquidation_price=float(p_liq[k]), extreme=float(worst[k]),
                    close=float(c[k]), close_crossed=bool(hit_close[k]),
                    equity_at_bar_start=float(E[k]),

@@ -53,18 +53,14 @@ SIZE_COLS = {"trades": ["size"], "quotes": ["bid_sz", "ask_sz"]}
 
 
 def to_float64(df: pd.DataFrame) -> pd.DataFrame:
-    f32 = [c for c in df.columns if str(df[c].dtype) in ("float32", "Float32")]
+    f32 = [c for c in df.columns if str(df[c].dtype) in ("float16", "float32", "Float32")]
     return df.astype({c: "float64" for c in f32}) if f32 else df
 
 
-def _utc(s: pd.Series) -> pd.Series:
-    """Datetimes or strings to UTC; epoch numbers (a CSV export of a timestamp column) by their
-    magnitude: s, ms, us (Aperiodic's raw resolution) or ns. pandas alone would read them as ns."""
-    if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
-        v = float(s.dropna().abs().median()) if s.notna().any() else 0.0
-        unit = "ns" if v > 1e17 else "us" if v > 1e14 else "ms" if v > 1e11 else "s"
-        return pd.to_datetime(s, unit=unit, utc=True)
-    return pd.to_datetime(s, utc=True)
+def _utc(s: pd.Series, name: str = "time") -> pd.Series:
+    """Datetimes, strings, or epoch numbers to UTC via qsio.to_utc (rejects mixed units and 0)."""
+    import qsio
+    return qsio.to_utc(s, name)
 
 
 def contract_value(venue: str, symbol: str, override: float | None) -> float | None:
@@ -77,6 +73,8 @@ def contract_value(venue: str, symbol: str, override: float | None) -> float | N
                          "USD face value, so base units = contracts x face value / price, not a "
                          "constant. This script converts linear swaps only; convert it yourself.")
     if override is not None:
+        if not (override > 0):
+            raise ValueError(f"--contract-value must be positive, got {override:g}")
         return float(override)
     if symbol in OKX_CONTRACT_VALUE:
         return OKX_CONTRACT_VALUE[symbol]
@@ -94,7 +92,7 @@ def map_bars(df: pd.DataFrame, *, venue: str, symbol: str, interval: str,
     if clock not in ("exchange", "recv"):
         raise ValueError("clock must be 'exchange' or 'recv' (timestamp='true' bars are 'recv')")
     out = to_float64(df.copy())
-    out["time"] = _utc(out["time"])
+    out["time"] = _utc(out["time"], "time")
     out = out.rename(columns={"volume_notional": "notional"})
     # a month is not a fixed step: a 1mo bar is known at the next month's first instant
     out["known_at"] = (out["time"] + pd.DateOffset(months=1) if interval == "1mo"
@@ -110,7 +108,7 @@ def map_raw(df: pd.DataFrame, *, kind: str, venue: str, symbol: str,
     out = to_float64(df.copy()).rename(columns=RAW_RENAME)
     for c in ("ts_event", "ts_recv", "next_funding_ts"):
         if c in out.columns:
-            out[c] = _utc(out[c])
+            out[c] = _utc(out[c], c)
     if "exchange_timestamp_kind" in out.columns:
         out["ts_event_modelled"] = out.pop("exchange_timestamp_kind").astype(str).eq("modelled")
     cv = contract_value(venue, symbol, contract_value_override) if kind in SIZE_COLS else None
@@ -128,6 +126,7 @@ def map_raw(df: pd.DataFrame, *, kind: str, venue: str, symbol: str,
 
 
 def main(argv: list[str] | None = None) -> int:
+    import qsio
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--input", required=True, help="Aperiodic Parquet or CSV file")
     p.add_argument("--kind", required=True,
@@ -140,10 +139,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--contract-value", type=float, help="OKX: base units per contract")
     p.add_argument("--out", required=True, help="output .parquet or .csv")
     a = p.parse_args(argv)
-    path = Path(a.input)
-    if not path.exists():
-        raise SystemExit(f"{path} does not exist")
-    df = pd.read_parquet(path) if path.suffix == ".parquet" else pd.read_csv(path)
+    try:
+        df = qsio.read_raw(a.input)
+    except (FileNotFoundError, ValueError) as exc:
+        raise SystemExit(str(exc)) from None
     try:
         if a.kind == "bars":
             if not a.interval:
@@ -154,7 +153,9 @@ def main(argv: list[str] | None = None) -> int:
                           contract_value_override=a.contract_value)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
-    (out.to_parquet if a.out.endswith(".parquet") else out.to_csv)(a.out, index=False)
+    out_path = Path(a.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    (out.to_parquet if out_path.suffix.lower() in (".parquet", ".pq") else out.to_csv)(out_path, index=False)
     print(f"Wrote {len(out)} rows to {a.out}: {a.kind} on {a.venue} {a.symbol}"
           + (f", {a.interval} bars left-labelled (known_at = time + {a.interval}), clock={a.clock}"
              if a.kind == "bars" else ""))

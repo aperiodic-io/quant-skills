@@ -26,7 +26,6 @@
         "lookahead-audit",
         "overfitting-control",
         "signal-evaluation",
-        "order-flow-imbalance",
         "pairs-mean-reversion"
       ]
     },
@@ -223,25 +222,6 @@
       "path": "plugins/quant-foundations/skills/signal-evaluation/SKILL.md",
       "url": "https://github.com/aperiodic-io/quant-skills/blob/main/plugins/quant-foundations/skills/signal-evaluation/SKILL.md",
       "install": "/plugin install quant-foundations@quant-skills"
-    },
-    {
-      "name": "order-flow-imbalance",
-      "plugin": "quant-microstructure",
-      "description": "Computes order-flow imbalance from trades (signed by the venue's aggressor flag, read the right way round) or from L1 quotes (Cont-Kukanov-Stoikov OFI), and separates the contemporaneous fit, which is high by construction, from a predictive test that starts after the bar closes plus latency. Use when someone asks about order flow, OFI, CVD, taker buy/sell volume, Binance isBuyerMaker, trade signing, book imbalance, or whether flow predicts price.",
-      "use_cases": [
-        "find-new-alpha"
-      ],
-      "aperiodic_datasets": [
-        "flow",
-        "l1_imbalance",
-        "l2_imbalance",
-        "raw:trades",
-        "raw:quotes"
-      ],
-      "example_prompt": "Compute order-flow imbalance from these trades and test whether it predicts the next bar.",
-      "path": "plugins/quant-microstructure/skills/order-flow-imbalance/SKILL.md",
-      "url": "https://github.com/aperiodic-io/quant-skills/blob/main/plugins/quant-microstructure/skills/order-flow-imbalance/SKILL.md",
-      "install": "/plugin install quant-microstructure@quant-skills"
     },
     {
       "name": "portfolio-allocation",

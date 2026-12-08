@@ -20,7 +20,7 @@ import pytest
 import tca
 
 T0 = pd.Timestamp("2025-05-12 14:00", tz="UTC")
-FIX = Path(__file__).parent / "fixtures" / "order-flow-imbalance"
+FIX = Path(__file__).parent / "fixtures" / "execution-tca"
 
 
 def _quotes(times_mids, half_spread=0.1):

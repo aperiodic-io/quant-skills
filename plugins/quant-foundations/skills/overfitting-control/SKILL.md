@@ -15,26 +15,22 @@ metadata:
 
 # Overfitting control
 
-Two jobs. (a) "Is the best backtest real?": the Sharpe of the winner among N tries is biased up,
-and the fix is to compare it with what the best of N skill-less tries would show (Deflated Sharpe
-Ratio) and to measure how often the in-sample winner falls below the median out of sample (PBO).
-(b) "Is this model's cross-validated score real?": with labels that span several bars, shuffled
-K-fold trains on the future of its own test set. Agents get both wrong in predictable ways: a
-t-test on the winner, an annualised Sharpe in a per-period formula, excess kurtosis where raw is
-needed, trials that "don't count", and `KFold(shuffle=True)`.
+Two jobs: (a) test whether the best of N backtests survives selection bias (Deflated Sharpe Ratio,
+PBO via CSCV, MinTRL), and (b) cross-validate time-series models with overlapping labels without
+leaking future rows into training (purged, embargoed K-fold and CPCV).
 
 ## Data
 
 - **Trials** (for DSR and PBO): a T x N table of per-period returns, one column per configuration
   tried, every column on the same dates; an optional `time` column. Returns, not equity curves:
-  both scripts refuse a column that looks like a level, a row number or an epoch time.
+  both scripts refuse columns that look like levels, row numbers or epoch times.
 - **ML samples** (for CV): one row per sample in time order, feature columns, a label column, and
   where each label ends: a `t1` column (time or row number) or a fixed `--horizon` in rows.
 
 Use your own data: pass `--input trials.parquet` (or `.csv`) to `dsr.py` and `pbo.py`, and
 `--input samples.parquet --features f1,f2 --label y --horizon 20` to `purged_cv.py`. These scripts
-never fetch anything. (They share the repository's loader, `qsio.py`, which other skills use to
-fetch Aperiodic's free sample; this repository is published by Aperiodic.)
+run offline on your own data only (they share `qsio.py`, which other skills use for Aperiodic's
+optional free sample).
 
 ## Procedure
 
@@ -106,24 +102,21 @@ fetch Aperiodic's free sample; this repository is published by Aperiodic.)
   gives 0.99999994. Every input is per period: daily Sharpe for daily returns.
 - **Excess kurtosis where raw is needed.** scipy and pandas return excess. The PSR paper's 0.913
   becomes 0.920. `dsr.py` refuses a kurtosis below 1 + skew^2, which can only be excess.
-- **A t-test on the winner is not a test of the winner.** Best of 200 configurations, Sharpe 2.1
-  over three years of daily data: t = 3.64 and an undeflated PSR of 0.9999, but SR0 = 1.60
-  annualised and DSR = 0.807, so it does not pass at 95%; MinTRL is 10.8 years.
-- **DSR asks more than Bonferroni.** The same winner passes a Bonferroni test that all 200 have
-  zero Sharpe (adjusted p = 0.028), so all-noise is unlikely; DSR = 0.807 says its true Sharpe is
-  not shown to exceed SR0 = 1.60, the level the best of 200 lucky tries reaches on average. Say
-  which question your number answers.
-- **A CSV saved with pandas' default index has an `Unnamed: 0` column.** Read as a trial, it has
-  the best Sharpe in every split: 30 noise trials gave PBO 0.000 and DSR 1.0000 instead of 0.506
-  and 0.6686. Both scripts drop it with a note; write `to_csv(index=False)`.
-- **Trials that "don't count" do count.** Discarded, failed and earlier runs all enter N. Leaving
-  losers out of the matrix raises the DSR and lowers PBO. A configuration that never traded (an
-  all-zero column) stays in: both scripts score it as Sharpe 0.
-- **Correlated trials are not independent trials, but the headline still uses N.** In a test with
-  200 trials built from 5 families, the effective N was 5. Report it beside N, not instead of it.
-- **Shuffled K-fold on overlapping labels.** On a pure random walk with 20-bar labels, shuffled
-  5-fold accuracy is 0.666; purged and embargoed contiguous 5-fold is 0.498. Never
-  `KFold(shuffle=True)` or `train_test_split(shuffle=True)` on overlapping labels.
+- **A t-test on the winner ignores selection bias.** A high single-strategy t-stat or undeflated
+  PSR can still fail DSR at 95% once N is large, because SR0 rises with N.
+- **DSR asks more than Bonferroni.** Bonferroni tests whether all N trials have zero Sharpe; DSR
+  tests whether the winner's true Sharpe exceeds SR0, the expected maximum of N skill-less tries.
+  State which question your number answers.
+- **A CSV saved with pandas' default index has an `Unnamed: 0` column.** Read as a trial, a
+  monotonic row index dominates every split and drives PBO to 0 and DSR to 1. Both scripts drop it
+  with a note; write `to_csv(index=False)`.
+- **Every trial counts.** Discarded, failed and earlier runs all enter N. Leaving losers out of the
+  matrix inflates DSR and lowers PBO. All-zero configurations (never traded) stay in with Sharpe 0.
+- **Effective N is a sensitivity, not a replacement for N.** Correlated trial families reduce
+  effective N; report it beside N, not instead of it.
+- **Shuffled K-fold leaks overlapping labels.** On a random walk with multi-bar forward labels,
+  shuffled K-fold reports far above 50% accuracy while purged, embargoed contiguous K-fold stays
+  near 50%. Never use `KFold(shuffle=True)` or `train_test_split(shuffle=True)` on overlapping labels.
 - **`TimeSeriesSplit` is not purging.** Without `gap` set to the label span it trains on labels
   that end inside the test window, and it never embargoes.
 - **skfolio's `purged_size` counts rows and applies on both sides of each test fold**; set it to

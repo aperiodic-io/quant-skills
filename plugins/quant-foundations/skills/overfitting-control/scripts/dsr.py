@@ -132,6 +132,8 @@ def effective_trials(M: np.ndarray, k_max: int = 40, seed: int = 0, min_silhouet
             D = PCA(pca_dims, svd_solver="randomized", random_state=seed).fit_transform(D)
         for k in range(2, min(N - 1, k_max) + 1):
             lab = KMeans(k, n_init=3, random_state=seed).fit(D).labels_
+            if len(np.unique(lab)) < 2:
+                continue
             s = silhouette_samples(D, lab)
             q = s.mean() / s.std() if s.std() > 0 else -np.inf
             if q > best[0]:
@@ -149,7 +151,8 @@ def effective_trials(M: np.ndarray, k_max: int = 40, seed: int = 0, min_silhouet
             continue
         w = np.where(v > 0, 1.0 / np.where(v > 0, v, 1.0), 0.0)
         rc = X @ (w / w.sum())
-        srs.append(rc.mean() / rc.std(ddof=1))
+        sd = float(rc.std(ddof=1))
+        srs.append(float(rc.mean() / sd) if sd > 0 else 0.0)
     return {"effective_n": int(len(srs)), "mean_silhouette": mean_sil,
             "cluster_sr_var": float(np.var(srs, ddof=1)) if len(srs) > 1 else None,
             "cluster_sizes": [int((lab == c).sum()) for c in np.unique(lab)],
@@ -276,6 +279,8 @@ def main(argv=None) -> dict:
     args = p.parse_args(argv)
     warn: list[str] = []
 
+    if args.sr is not None and args.input:
+        raise SystemExit("pass either --input trials.parquet or --sr (summary mode), not both")
     if args.sr is not None:
         if not args.sr_units:
             raise SystemExit("say what --sr is in: --sr-units annual (with --periods-per-year) or "
@@ -284,6 +289,8 @@ def main(argv=None) -> dict:
             raise SystemExit("summary mode needs --n-obs (T) and --n-trials (every configuration tried)")
         if args.n_obs < 3 or args.n_trials < 1:
             raise SystemExit("--n-obs must be at least 3 and --n-trials at least 1")
+        if args.kurt is not None and args.excess_kurt is not None:
+            raise SystemExit("pass either --kurt (raw) or --excess-kurt, not both")
         ppy = _per_year(args)
         if args.sr_units == "annual" and not ppy:
             raise SystemExit("an annual Sharpe needs --periods-per-year (365 for daily 24/7 data, "
@@ -292,10 +299,13 @@ def main(argv=None) -> dict:
         if args.sr_units == "period" and abs(sr) > 1.0:
             warn.append(f"a per-period Sharpe of {sr} is very high: is it annualised?")
         var = args.sr_var
-        if var is not None and (args.var_units or args.sr_units) == "annual":
-            if not ppy:
-                raise SystemExit("an annual --sr-var needs --periods-per-year or --interval")
-            var = var / ppy
+        if var is not None:
+            if var < 0:
+                raise SystemExit(f"--sr-var must be non-negative, got {var:g}")
+            if (args.var_units or args.sr_units) == "annual":
+                if not ppy:
+                    raise SystemExit("an annual --sr-var needs --periods-per-year or --interval")
+                var = var / ppy
         kurt = args.kurt if args.kurt is not None else (args.excess_kurt + 3.0 if args.excess_kurt is not None else 3.0)
         check_kurtosis(args.skew, kurt)
         res = evaluate(sr, args.n_obs, args.n_trials, var, args.skew, kurt, ppy)
@@ -313,8 +323,8 @@ def main(argv=None) -> dict:
         warn += notes
         if M.shape[1] < 2:
             raise SystemExit("the trial matrix needs one numeric column per configuration (T x N)")
-        if len(M) < 3:
-            raise SystemExit(f"only {len(M)} complete rows; the Sharpe ratios need at least 3")
+        if len(M) < 4:
+            raise SystemExit(f"only {len(M)} complete rows; sample kurtosis needs at least 4")
         X = M.to_numpy(dtype=float)
         t = from_trials(X, args.n_trials)
         if args.n_trials is not None and args.n_trials < t["n_in_file"]:
@@ -331,15 +341,23 @@ def main(argv=None) -> dict:
                         "file; their Sharpe ratios are assumed to vary like the ones present")
         if not args.no_effective_n:
             e = effective_trials(X)
-            if e["effective_n"] < t["n_in_file"] and e.get("cluster_sr_var"):
+            if e["effective_n"] < t["n_in_file"] and e.get("cluster_sr_var") is not None and math.isfinite(e["cluster_sr_var"]):
                 e["dsr_at_effective_n"] = dsr(t["sr"], t["T"], t["skew"], t["kurt"], e["effective_n"], e["cluster_sr_var"])
             res["effective"] = e
         header = f"{provenance}, best trial '{res['best_trial']}' of {t['n_in_file']} in the file"
     res["warnings"] = warn
     print(markdown(res, header))
     if args.json:
+        def _clean(v):
+            if isinstance(v, float):
+                return None if (math.isnan(v) or math.isinf(v)) else v
+            if isinstance(v, dict):
+                return {k: _clean(val) for k, val in v.items()}
+            if isinstance(v, list):
+                return [_clean(val) for val in v]
+            return v
         with open(args.json, "w") as f:
-            json.dump(res, f, indent=2, default=lambda x: None if x == float("inf") else float(x))
+            json.dump(_clean(res), f, indent=2, default=float)
     return res
 
 

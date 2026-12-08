@@ -37,9 +37,15 @@ def trailing_fit(la: pd.Series, lb: pd.Series, window: int, expanding: bool = Fa
     vb = roll(lb).var(ddof=0)
     cab = roll(la).cov(lb, ddof=0)
     va = roll(la).var(ddof=0)
+    vd = roll(la - lb).var(ddof=0)
     beta = cab / vb
     alpha = ma - beta * mb
-    sd = np.sqrt(np.maximum(va - beta ** 2 * vb, 0.0))
+    # Exact identity: Var(la - beta*lb) = Var(la - lb) - (beta - 1)^2 * Var(lb), avoiding
+    # catastrophic cancellation when beta ~ 1 and R^2 ~ 1.
+    res_var = np.where(np.abs(beta - 1.0) < np.abs(beta),
+                       vd - (beta - 1.0) ** 2 * vb,
+                       va - beta ** 2 * vb)
+    sd = pd.Series(np.sqrt(np.maximum(res_var, 0.0)), index=la.index)
     return alpha, beta, sd
 
 

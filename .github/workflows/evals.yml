@@ -11,7 +11,7 @@ name: evals
 # `auth: auto` uses the OAuth token when it is set, else the API key. Claude Code itself prefers
 # the API key when both are in the environment, so the run step removes the one not chosen.
 #
-# 47 cases x 3 runs x 2 arms is 282 agent runs per model, plus the LLM graders' judge calls. On an
+# 42 cases x 3 runs x 2 arms is 252 agent runs per model, plus the LLM graders' judge calls. On an
 # API key, expect roughly US$60 to US$140 on Opus from the pilot runs, less on Sonnet and much less
 # on Haiku. On a subscription the dollar figures are list-price estimates, not a bill, and the
 # usage limits are the real ceiling: try a pilot first (models: haiku, runs: 1, plugins:

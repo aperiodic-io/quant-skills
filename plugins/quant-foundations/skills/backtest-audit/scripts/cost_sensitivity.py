@@ -64,10 +64,10 @@ def _root(f, c0: float) -> float:
 def cost_curve(bars: pd.DataFrame, target, *, interval: str, costs_bps, sizing: str = "units",
                capital: float | None = None, funding: pd.DataFrame | None = None,
                execution: str = "next-open", inverse: bool = False,
-               contract_value: float = 1.0) -> tuple[pd.DataFrame, dict]:
+               contract_value: float = 1.0, positions_are: str = "targets") -> tuple[pd.DataFrame, dict]:
     """One row per all-in cost per side: net PnL, net Sharpe, net total return; and c*."""
     common = dict(interval=interval, execution=execution, sizing=sizing, capital=capital,
-                  inverse=inverse, contract_value=contract_value)
+                  inverse=inverse, contract_value=contract_value, positions_are=positions_are)
     base = rp.ledger(bars, target, funding=funding, **common)
     cap = capital or rp._peak_notional(base)
     gross, fund = float(base["gross_pnl"].sum()), float(base["funding"].sum())
@@ -129,7 +129,8 @@ def main(argv=None) -> int:
         curve, info = cost_curve(bars, target, interval=args.interval, costs_bps=costs,
                                  sizing=args.sizing, capital=args.capital, funding=funding,
                                  execution="same-close" if args.same_bar else "next-open",
-                                 inverse=args.inverse, contract_value=args.contract_value)
+                                 inverse=args.inverse, contract_value=args.contract_value,
+                                 positions_are=args.positions_are)
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
     print(f"Data: {prov}\n")

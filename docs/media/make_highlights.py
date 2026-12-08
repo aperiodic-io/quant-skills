@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
-"""Render the three README highlight charts, each in a light and a dark version.
+"""Render the two README highlight charts, each in a light and a dark version.
 
     python docs/media/make_highlights.py
 
   backtest-equity       backtest-audit: the naive backtest's equity against the recomputed one
-  ofi-same-vs-next      order-flow-imbalance: flow explains its own bar, not the next one
   sharpe-annualisation  performance-metrics: 252 vs 105,120 periods a year, with the 95% interval
 
 Every number on a chart is computed here, from Aperiodic's free sample (Binance BTC-USDT
 perpetual, 5m bars, May 2025, no key) loaded through the skills' own qsio.py, by the skills' own
-functions (audit_backtest.py and recompute_pnl.py, ofi.py, metrics.py), and printed to stdout.
+functions (audit_backtest.py and recompute_pnl.py, metrics.py), and printed to stdout.
 qsio caches the sample under QUANT_SKILLS_CACHE (default ~/.cache/quant-skills) and downloads it
 when absent.
 
@@ -41,20 +40,18 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 from matplotlib import font_manager  # noqa: E402
-from matplotlib.ticker import FixedLocator, FuncFormatter, MaxNLocator, NullLocator  # noqa: E402
+from matplotlib.ticker import FixedLocator, FuncFormatter, NullLocator  # noqa: E402
 from PIL import Image  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = Path(__file__).resolve().parent
-SCRIPTS = [ROOT / "plugins/quant-microstructure/skills/order-flow-imbalance/scripts",
-           ROOT / "plugins/quant-foundations/skills/backtest-audit/scripts",
+SCRIPTS = [ROOT / "plugins/quant-foundations/skills/backtest-audit/scripts",
            ROOT / "plugins/quant-foundations/skills/performance-metrics/scripts"]
 for p in SCRIPTS:  # every copy of qsio.py is identical (tools/check.py fails if one drifts)
     sys.path.insert(0, str(p))
 
 import audit_backtest as ab  # noqa: E402
 import metrics  # noqa: E402
-import ofi  # noqa: E402
 import qsio  # noqa: E402
 import recompute_pnl as rp  # noqa: E402
 
@@ -259,79 +256,7 @@ def chart_backtest(d: dict, mode: str) -> None:
     save(f, "backtest-equity", mode)
 
 
-# --------------------------------------------------------------------------- 2. order flow
-N_GROUPS = 20
-
-
-def ofi_numbers() -> dict:
-    """The skill's own `ofi.py bars --source aperiodic --sample btc-5m --horizons 1` path."""
-    flow = qsio.fetch_aperiodic("flow", sample=SAMPLE)
-    ohlcv = qsio.fetch_aperiodic("ohlcv", sample=SAMPLE)
-    df = flow.merge(ohlcv[["time", "close", "volume", "volume_notional"]], on="time", how="inner")
-    interval = qsio.FREE_SAMPLES[SAMPLE]["interval"]
-    bars = ofi.bar_bars(df, "close", interval, pd.Timedelta("0s"), [1])
-    bars = ofi.add_flow_features(bars, "taker_buy_volume", "taker_sell_volume", 60)
-    res = ofi.analyse(bars, "imbalance", [1], drop_empty=False)
-    same, nxt = res["contemporaneous"], res["predictive"]["1"]
-    # The chart draws group averages: the bars sorted by imbalance into equal-count groups. R2 is
-    # ofi.py's, over every bar.
-    d = bars[["imbalance", "ret", "fwd_1"]].replace([np.inf, -np.inf], np.nan).dropna()
-    g = pd.qcut(d["imbalance"].rank(method="first"), N_GROUPS, labels=False)
-    grp = d.groupby(g).agg(x=("imbalance", "mean"), same=("ret", "mean"), nxt=("fwd_1", "mean"),
-                           n=("imbalance", "size"))
-    grp[["same", "nxt"]] *= 1e4
-    print("\n[ofi-same-vs-next] ofi.bar_bars + ofi.add_flow_features + ofi.analyse, feature "
-          "'imbalance' = (taker_buy - taker_sell) / (taker_buy + taker_sell), latency 0")
-    print(f"  same bar: R2 {same['r2']:.4f} (raw {same['r2']:.6g}), n {same['n']:,}; next bar: R2 "
-          f"{nxt['r2']:.4f} (raw {nxt['r2']:.6g}), n {nxt['n']:,}")
-    print(f"  {N_GROUPS} groups of {grp['n'].min()} to {grp['n'].max()} bars ({len(d):,} bars); "
-          f"group averages, bp: same bar {grp['same'].min():.1f} to {grp['same'].max():.1f}, "
-          f"next bar {grp['nxt'].min():.1f} to {grp['nxt'].max():.1f}")
-    return {"grp": grp, "same": same, "nxt": nxt, "n": len(d)}
-
-
-def chart_ofi(d: dict, mode: str) -> None:
-    t = THEMES[mode]
-    grp = d["grp"]
-    f = Frame(5.6, t)
-    f.header("Order flow explains the bar it is measured in, not the next one")
-    ax = f.axes(1.05, 1.35, 5.45, 2.75)
-    ax.axhline(0, color=t["rule"], linewidth=1.0, zorder=1)
-    ax.axvline(0, color=t["rule"], linewidth=1.0, zorder=1)
-    ax.plot(grp["x"], grp["nxt"], color=t["muted"], linewidth=1.8, marker="o", markersize=5,
-            zorder=3)
-    ax.plot(grp["x"], grp["same"], color=t["signal"], linewidth=2.4, marker="o", markersize=6,
-            zorder=4)
-    lim = math.ceil(max(abs(grp["same"]).max(), abs(grp["nxt"]).max()) / 5) * 5
-    ax.set_ylim(-lim, lim)
-    ax.yaxis.set_major_locator(MaxNLocator(5, symmetric=True))
-    ax.yaxis.set_major_formatter(FuncFormatter(lambda v, _p: minus(f"{v:g}")))
-    ax.set_xlim(-0.6, 0.6)
-    ax.set_xticks([-0.5, -0.25, 0, 0.25, 0.5])
-    ax.set_xticklabels([minus(f"{v:g}") for v in (-0.5, -0.25, 0, 0.25, 0.5)])
-    ax.set_xlabel("Taker imbalance in the bar: (buy − sell) / (buy + sell)", color=t["muted"],
-                  labelpad=8)
-    ax.set_ylabel("Average log return, bp", color=t["muted"], labelpad=8)
-    last = grp.iloc[-1]
-    for key, colour, label, r2 in (("same", t["signal"], "The same bar's return", d["same"]["r2"]),
-                                   ("nxt", t["muted"], "The next bar's return", d["nxt"]["r2"])):
-        y = last[key]
-        ax.annotate(label, xy=(1, y), xycoords=("axes fraction", "data"), xytext=(12, 7),
-                    textcoords="offset points", ha="left", va="bottom",
-                    color=t["ink"] if key == "same" else t["muted"], fontsize=BODY,
-                    annotation_clip=False)
-        ax.annotate(f"R² {r2:.4f}", xy=(1, y), xycoords=("axes fraction", "data"),
-                    xytext=(12, -5), textcoords="offset points", ha="left", va="top",
-                    color=colour, fontsize=BODY + 2, fontfamily=MONO, fontweight="bold",
-                    annotation_clip=False)
-    per = int(round(d["n"] / N_GROUPS))
-    f.note(4.92, f"Five-minute bars sorted by imbalance into {N_GROUPS} groups of about {per}; each dot "
-                 f"is a group's average\nreturn. R² is ofi.py's, over all {d['same']['n']:,} bars. "
-                 "The same-bar fit is price impact, not a forecast.")
-    save(f, "ofi-same-vs-next", mode)
-
-
-# --------------------------------------------------------------------------- 3. Sharpe
+# --------------------------------------------------------------------------- 2. Sharpe
 def sharpe_numbers() -> dict:
     """The skill's own `metrics.py --source aperiodic --sample btc-5m` path: buy and hold of the
     ohlcv close, simple returns, periods per year from the time column on a 24/7 calendar."""
@@ -404,11 +329,10 @@ def chart_sharpe(d: dict, mode: str) -> None:
 
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
-    b, o, s = backtest_numbers(), ofi_numbers(), sharpe_numbers()
+    b, s = backtest_numbers(), sharpe_numbers()
     print()
     for mode in THEMES:
         chart_backtest(b, mode)
-        chart_ofi(o, mode)
         chart_sharpe(s, mode)
     return 0
 

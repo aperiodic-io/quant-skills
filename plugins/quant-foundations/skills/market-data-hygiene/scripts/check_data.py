@@ -111,10 +111,11 @@ def runs(mask: np.ndarray) -> list[tuple[int, int]]:
 def spikes(price: pd.Series, z: float = 8.0, window: int = 101) -> np.ndarray:
     """Bad prints: a jump that reverts on the next print, both far outside the local scale (QA only:
     a centred window is fine here because nothing is predicted from it)."""
-    r = np.log(price.astype(float)).diff()
-    mad = (r - r.rolling(window, center=True, min_periods=20).median()).abs() \
-        .rolling(window, center=True, min_periods=20).median() * 1.4826
-    zz = (r / mad.replace(0, np.nan)).to_numpy()
+    p = price.astype(float)
+    r = np.log(p.where(p > 0)).diff()
+    med = r.rolling(window, center=True, min_periods=20).median()
+    mad = (r - med).abs().rolling(window, center=True, min_periods=20).median() * 1.4826
+    zz = ((r - med) / mad.replace(0, np.nan)).to_numpy()
     nxt = np.roll(zz, -1)
     nxt[-1] = np.nan
     return np.flatnonzero((np.abs(zz) > z) & (np.abs(nxt) > z) & (np.sign(zz) != np.sign(nxt)))
@@ -146,10 +147,13 @@ def check(df: pd.DataFrame, *, kind: str = "auto", interval: str | None = None,
     rep.add("float64", "warn" if f32 else "pass", len(f32),
             f"float32 columns {f32}: cast to float64 before sums and differences" if f32 else "all floats float64")
 
-    back = int((t.diff() < pd.Timedelta(0)).sum())
-    rep.add("sorted", "fail" if back else "pass", back,
-            f"time goes backwards {back} times (first at row {int(np.argmax((t.diff() < pd.Timedelta(0)).to_numpy()))}); "
-            "sort deliberately and find out why" if back else f"non-decreasing '{tcol}'")
+    if t.isna().all() and len(t):
+        rep.add("sorted", "fail", len(t), f"cannot check sort order: '{tcol}' did not parse as times")
+    else:
+        back = int((t.diff() < pd.Timedelta(0)).sum())
+        rep.add("sorted", "fail" if back else "pass", back,
+                f"time goes backwards {back} times (first at row {int(np.argmax((t.diff() < pd.Timedelta(0)).to_numpy()))}); "
+                "sort deliberately and find out why" if back else f"non-decreasing '{tcol}'")
 
     # duplicates: bars by time; trades by trade id, never by timestamp
     keys = [k for k in ("venue", "symbol") if k in df.columns]
@@ -236,9 +240,11 @@ def check(df: pd.DataFrame, *, kind: str = "auto", interval: str | None = None,
 
     if kind == "bars" and {"open", "high", "low", "close"} <= set(df.columns):
         o, h, l, c = (df[k] for k in ("open", "high", "low", "close"))
-        bad = int(((l > np.minimum(o, c)) | (h < np.maximum(o, c)) | (l > h)).sum())
+        bad = int(((l > np.minimum(o, c)) | (h < np.maximum(o, c)) | (l > h)
+                   | (o <= 0) | (h <= 0) | (l <= 0) | (c <= 0)).sum())
         rep.add("ohlc", "fail" if bad else "pass", bad,
-                f"{bad} bars where low > min(open, close) or high < max(open, close)" if bad else "OHLC consistent")
+                f"{bad} bars with non-positive prices or inconsistent OHLC (low > min(o,c) or high < max(o,c))"
+                if bad else "OHLC consistent")
 
     px = df["close"] if "close" in df.columns else df["price"] if "price" in df.columns else \
         (df[col(df, "bid_px")] + df[col(df, "ask_px")]) / 2 if kind == "quotes" else None
@@ -254,7 +260,11 @@ def check(df: pd.DataFrame, *, kind: str = "auto", interval: str | None = None,
                 f"{len(sp)} prints that jump and revert next print (rows {list(sp[:5])})" if len(sp) else "no spike-and-revert prints")
 
     if kind == "quotes":
-        crossed = int((df[col(df, "bid_px")] >= df[col(df, "ask_px")]).sum())
+        bpx, apx = df[col(df, "bid_px")], df[col(df, "ask_px")]
+        bad_px = int(((bpx <= 0) | (apx <= 0)).sum())
+        if bad_px:
+            rep.add("quote_prices", "fail", bad_px, f"{bad_px} quotes with bid_px <= 0 or ask_px <= 0")
+        crossed = int((bpx >= apx).sum())
         rep.add("crossed", "warn" if crossed else "pass", crossed, f"{crossed} quotes with bid >= ask")
 
     if kind in ("trades", "quotes"):
@@ -268,7 +278,11 @@ def check(df: pd.DataFrame, *, kind: str = "auto", interval: str | None = None,
         else:
             rep.add("units", "pass" if v else "warn", int(not v),
                     f"venue {v}: sizes taken as base units" if v else "venue unknown: pass --venue so units can be checked")
-        neg = int((df[sz] <= 0).sum())
+        if kind == "quotes":
+            asz = col(df, "ask_sz")
+            neg = int(((df[sz] <= 0) | (df[asz] <= 0)).sum()) if asz else int((df[sz] <= 0).sum())
+        else:
+            neg = int((df[sz] <= 0).sum())
         if neg:
             rep.add("sizes", "fail", neg, f"{neg} rows with size <= 0")
 
@@ -283,11 +297,15 @@ def check(df: pd.DataFrame, *, kind: str = "auto", interval: str | None = None,
     rc = next((c for c in RECV_CANDIDATES if c in df.columns), None)
     if kind in ("trades", "quotes"):
         if rc and rc != tcol:
-            lat = (parse_time(df[rc])[0] - t).dt.total_seconds() * 1000
-            neg = int((lat < 0).sum())
-            rep.add("clocks", "warn" if neg else "pass", neg,
-                    f"receipt minus exchange time: median {lat.median():.1f} ms, p99 {lat.quantile(.99):.1f} ms; "
-                    f"{neg} rows received before they happened (clock skew)")
+            rt, rst, rdet = parse_time(df[rc])
+            lat = (rt - t).dt.total_seconds() * 1000
+            if rst == "fail" or lat.isna().all():
+                rep.add("clocks", "fail", 1, f"receipt time '{rc}' did not parse cleanly ({rdet})")
+            else:
+                neg = int((lat < 0).sum())
+                rep.add("clocks", "warn" if neg else "pass", neg,
+                        f"receipt minus exchange time: median {lat.median():.1f} ms, p99 {lat.quantile(.99):.1f} ms; "
+                        f"{neg} rows received before they happened (clock skew)")
         else:
             rep.add("clocks", "warn", 1, f"one clock only ('{tcol}'): say whether it is exchange or receipt time; "
                     "no latency-sensitive conclusions")

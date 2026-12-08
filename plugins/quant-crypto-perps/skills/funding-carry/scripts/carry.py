@@ -125,9 +125,9 @@ def load_settlements(path: str, venue: str, start: str | None = None,
         notes.append(f"{int(df['rate'].isna().sum())} rows have no rate and are dropped")
         df = df.dropna(subset=["rate"])
     if start:
-        df = df[df["settle_ts"] >= pd.Timestamp(start, tz="UTC")]
+        df = df[df["settle_ts"] >= pd.to_datetime(start, utc=True)]
     if end:
-        df = df[df["settle_ts"] < pd.Timestamp(end, tz="UTC")]
+        df = df[df["settle_ts"] < pd.to_datetime(end, utc=True)]
     return df.reset_index(drop=True), notes
 
 
@@ -136,6 +136,8 @@ def ledger(df: pd.DataFrame, side: str, notional: float | None = None,
     """Per-settlement payments for one side and the annualised carry. side: long | short.
     Positive payment = received. Uses qty x notional_price when both are given, else a constant
     notional."""
+    if side not in ("long", "short"):
+        raise ValueError(f"side must be 'long' or 'short', got {side!r}")
     s = 1.0 if side == "long" else -1.0
     out = df.copy()
     if qty is not None and "notional_price" in out.columns:
@@ -147,8 +149,7 @@ def ledger(df: pd.DataFrame, side: str, notional: float | None = None,
     out["side_rate"] = -s * out["rate"]            # what this side earns per unit notional
     out["payment"] = out["side_rate"] * out["notional"]
     t = out["settle_ts"]
-    hours = float((t.iloc[-1] - t.iloc[0]).total_seconds() / 3600 + out["interval_h"].iloc[0]) \
-        if len(out) else 0.0
+    hours = float(out["interval_h"].sum()) if len(out) else 0.0
     gap_h = t.diff().dt.total_seconds().div(3600)
     late = int((gap_h > out["interval_h"] + 0.5).sum())
     total = float(out["side_rate"].sum())
@@ -165,7 +166,7 @@ def ledger(df: pd.DataFrame, side: str, notional: float | None = None,
         # time-weighted: each settlement counts for the hours it covers (sum / hours), not 1/n
         "mean_rate_per_hour": float(out["rate"].sum() / hours) if hours else None,
         "share_positive_rates": float((out["rate"] > 0).mean()) if len(out) else None,
-        "naive_x3x365_apr": -s * mean_rate * 3 * 365,
+        "naive_x3x365_apr": -s * mean_rate * 3 * 365 if len(out) else None,
     }
     if "rate_type" in out.columns:
         rt = out["rate_type"].astype(str).str.strip().str.lower()
@@ -280,6 +281,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "basis-trade":
         if args.qty <= 0 or min(args.spot_entry, args.perp_entry, args.spot_exit, args.perp_exit) <= 0:
             raise SystemExit("--qty and the four prices must be positive")
+        if args.fee_bps < 0 or (args.days is not None and args.days <= 0):
+            raise SystemExit("--fee-bps must be non-negative and --days must be positive")
         if args.funding_input:
             df, notes = load_settlements(args.funding_input, args.venue, args.start, args.end)
             if df.empty:
@@ -327,18 +330,24 @@ def main(argv: list[str] | None = None) -> int:
     # ledger
     if args.source == "aperiodic":
         bars, prov = qsio.load_from_args(args, dataset="funding")
-        bar = pd.Timedelta(bars["time"].diff().median())
+        s_info = qsio.FREE_SAMPLES[args.sample]
+        bar = pd.Timedelta(qsio.interval_timedelta(s_info["interval"]))
+        upd = sf.first_col(bars, sf.UPDATE_NAMES)
         sched = sf.fixed_schedule(bars["time"].iloc[0], bars["time"].iloc[-1] + bar,
                                   sf.DEFAULT_INTERVAL_H[args.venue], inclusive="both")
-        m = sf.rebuild(bars, sched, bar, "time", "funding_rate")
+        m = sf.rebuild(bars, sched, bar, "time", "funding_rate", updates_col=upd)
         df = m[m["status"] != "missing"][["settle_ts", "rate", "interval_h"]].reset_index(drop=True)
         notes = ["settlements rebuilt from the running estimate (the bar ending at each "
                  f"settlement, fixed {sf.DEFAULT_INTERVAL_H[args.venue]}h schedule); for a schedule "
                  "or interval that changes, run settled_funding.py with --venue-history first"]
+        n_noupd = int((m["status"] == "no_update").sum())
+        if n_noupd:
+            notes.append(f"{n_noupd} settlement(s) had no estimate update in their interval (status=no_update): "
+                         "confirm against the venue's settled history with settled_funding.py --venue-history")
         if args.start:
-            df = df[df["settle_ts"] >= pd.Timestamp(args.start, tz="UTC")]
+            df = df[df["settle_ts"] >= pd.to_datetime(args.start, utc=True)]
         if args.end:
-            df = df[df["settle_ts"] < pd.Timestamp(args.end, tz="UTC")]
+            df = df[df["settle_ts"] < pd.to_datetime(args.end, utc=True)]
     else:
         if not args.input:
             raise SystemExit("pass --input settled.csv (or --source aperiodic for the free sample)")
@@ -373,9 +382,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"- Not the answer: mean rate x 3 x 365 gives {res['naive_x3x365_apr']:.2%}, which "
               "assumes 8-hour settlements.")
     if res.get("special_rate_rows"):
+        ex_v = "received" if res["side_return_ex_special"] >= 0 else "paid"
         print(f"- {res['special_rate_rows']} rows are not 'Regular' (Binance 'Special' = dividend "
               "adjustment on stock perps): report them separately from carry. Without them the "
-              f"{args.side} earned {res['side_return_ex_special']:.4%} of notional.")
+              f"{args.side} {ex_v} {abs(res['side_return_ex_special']):.4%} of notional.")
     if args.out:
         led.to_csv(args.out, index=False)
         print(f"\nWrote the ledger to {args.out}")
