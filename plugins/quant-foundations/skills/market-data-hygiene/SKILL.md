@@ -10,7 +10,7 @@ license: MIT
 compatibility: Python 3.11+ with numpy and pandas
 metadata:
   use-cases: load-and-clean-data
-  aperiodic-datasets: ohlcv funding raw:trades
+  aperiodic-datasets: ohlcv funding
   example-prompt: "Check this Parquet file before I use it: gaps, duplicates, units and timestamps."
 ---
 
@@ -35,8 +35,8 @@ Inputs, in the canonical schema (extra columns are kept):
 Use your own data with `--input file.parquet` (or `.csv`, `--time-col` for another time column).
 Optionally, try Aperiodic's free no-key samples (this repository is published by Aperiodic):
 `--source aperiodic --sample btc-5m --dataset ohlcv` or `--sample nvda-1h --dataset funding`.
-Aperiodic conventions: left-labelled bars, float32 volume/funding, OKX raw trade sizes in
-contracts, and `funding_rate_update_frequency = 0` when unchanged; `aperiodic-data` loads them.
+Aperiodic conventions: left-labelled bars, float32 volume/funding, and
+`funding_rate_update_frequency = 0` when unchanged; `aperiodic-data` loads them.
 
 ## Procedure
 
