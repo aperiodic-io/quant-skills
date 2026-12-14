@@ -323,7 +323,7 @@ Read this file when you need a dataset id or a field name. Conventions for every
 - `leverage_index`: Open interest notional divided by the 7-day time-decayed mean of daily taker notional, over the days before the bar's day. Open interest per dollar a day trades
 - `crowding`: 1e4 × 1-day time-decayed funding rate × max(0, 100 × (log open interest − its 3.5-day time-decayed mean)). Funding, in bps per venue funding period, paid on positions being added; 0 while positions shrink
 
-## Raw datasets (Prime + Raw plan)
+## Raw datasets (Institutional plan)
 
 One file per calendar month before 2026-08-01 and one per day after; whole-month files must be
 filtered on `exchange_timestamp`. Map columns with `scripts/to_canonical.py`.
