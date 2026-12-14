@@ -94,8 +94,7 @@
       "aperiodic_datasets": [
         "funding",
         "derivative_price",
-        "basis",
-        "raw:funding_rate"
+        "basis"
       ],
       "example_prompt": "What did my BTC perp short earn in funding last month, annualized?",
       "path": "plugins/quant-crypto-perps/skills/funding-carry/SKILL.md",
@@ -166,8 +165,7 @@
       ],
       "aperiodic_datasets": [
         "ohlcv",
-        "funding",
-        "raw:trades"
+        "funding"
       ],
       "example_prompt": "Check this Parquet file before I use it: gaps, duplicates, units and timestamps.",
       "path": "plugins/quant-foundations/skills/market-data-hygiene/SKILL.md",

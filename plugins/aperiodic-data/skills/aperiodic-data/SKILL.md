@@ -20,18 +20,17 @@ This skill is published by Aperiodic, the company that sells this data, and it i
 other skill in this repository works on your own data; use this one only when the user asks for
 Aperiodic data, already has Aperiodic files, or wants a free sample to try something on. It exists
 because Aperiodic's files are easy to misread: the bar stamp is the bar's open, the funding column
-is a running estimate, OKX raw sizes are contracts, and a plan boundary looks like an error.
+is a running estimate, and a plan boundary looks like an error.
 
 ## Data
 
-What is free, exactly (no key, no signup):
+This skill covers Aperiodic's metrics datasets, which are bars. What is free, exactly (no key,
+no signup):
 
 - every metrics dataset on the **BTC-USDT perp, Binance, 5m bars, May 2025**
   (`--sample btc-5m`: `perpetual-BTC-USDT:USDT`, 2025-05-01 to 2025-05-31);
 - every metrics dataset on the **NVDA-USDT perp, Binance, 1h bars, July 2026**
-  (`--sample nvda-1h`: `perpetual-NVDA-USDT:USDT`, 2026-07-01 to 2026-07-31);
-- raw **trades** of the BTC perp on **Binance and OKX, June 2025** (a different month from the BTC
-  metrics, so a raw-versus-metrics check needs Binance's public archive for the same month).
+  (`--sample nvda-1h`: `perpetual-NVDA-USDT:USDT`, 2026-07-01 to 2026-07-31).
 
 A free account adds every metrics dataset for **Q3 2026 on BTC, ETH, SOL and 10 RWA perps**, at 1h
 to 1d bars. Anything else needs a plan: link https://aperiodic.io/pricing and quote no price. The
@@ -44,7 +43,7 @@ this skill's `to_canonical.py` maps Aperiodic files you already have into those 
 
 1. **Is Aperiodic needed?** If the user has their own data, use it and stop here.
 2. **Pick the dataset and field.** Read `references/catalog.md` when you need a dataset id, a field
-   name or which plan tier a dataset sits in. Metrics are bars; raw tables are ticks.
+   name or which plan tier a dataset sits in.
 3. **Fetch, by whichever route is connected** (always pass the clock: `exchange` = venue time,
    `true` = Aperiodic's receipt time):
    - **MCP** (this plugin's `.mcp.json` connects `https://aperiodic.io/mcp`): `list_datasets`,
@@ -52,8 +51,8 @@ this skill's `to_canonical.py` maps Aperiodic files you already have into those 
      one hour), never rows. Load them in code (Polars or pandas); use `summarize` only when there
      is no code. `search` and `fetch` read the catalog as documents. `live_feed` only describes how
      your own code connects to the real-time metrics WebSocket, which needs an API key.
-   - **Python** (`pip install "aperiodic[pandas]"`), through the script (metrics only; it refuses
-     raw tables and unknown dataset ids with the list of valid ones):
+   - **Python** (`pip install "aperiodic[pandas]"`), through the script (it refuses an unknown
+     dataset id with the list of valid ones):
      ```bash
      python3 scripts/fetch.py funding --sample btc-5m --out btc_funding_5m.parquet
      python3 scripts/fetch.py ohlcv --exchange binance-futures --symbol perpetual-ETH-USDT:USDT \
@@ -63,27 +62,16 @@ this skill's `to_canonical.py` maps Aperiodic files you already have into those 
      map columns at the same time. Keys come from `APERIODIC_API_KEY` or `python -m aperiodic login`.
    - **CLI**: `aperiodic flow --preview --exchange binance-futures --symbol perpetual-NVDA-USDT:USDT
      --interval 1h --timestamp exchange --start-date 2026-07-01 --end-date 2026-07-31 --output-dir ./data`
-   - **Raw trades**: `aperiodic.get_raw(dataset="trades", exchange="okx-perps",
-     symbol="perpetual-BTC-USDT:USDT", start_date=date(2025, 6, 1), end_date=date(2025, 6, 30),
-     preview=True, output="pandas")`. If the answer lists the month under `missing_periods` and
-     returns no file, say so; do not substitute another source without saying it.
 4. **Map to the canonical columns** (skip if you used `--canonical`):
    ```bash
-   python3 scripts/to_canonical.py --input btc_funding_5m.parquet --kind bars --interval 5m \
+   python3 scripts/to_canonical.py --input btc_funding_5m.parquet --interval 5m \
      --venue binance-futures --symbol perpetual-BTC-USDT:USDT --out btc_funding_canon.parquet
-   python3 scripts/to_canonical.py --input okx_trades.parquet --kind trades --venue okx-perps \
-     --symbol perpetual-BTC-USDT:USDT --out okx_trades_canon.parquet
    ```
    | Aperiodic | Canonical |
    |---|---|
    | metrics `time` (bar open, UTC) | `time`, plus `known_at = time + interval` |
    | `volume_notional` | `notional` |
    | `timestamp="true"` bars | same columns, `clock = recv` |
-   | raw `exchange_timestamp`, `local_timestamp` | `ts_event`, `ts_recv` |
-   | raw `id`, `amount` | `trade_id`, `size` (OKX: contracts x contract value; contracts kept in `size_contracts`) |
-   | raw `bid_price`, `bid_amount`, `ask_*` | `bid_px`, `bid_sz`, `ask_*` (OKX sizes converted) |
-   | raw `next_funding_timestamp` | `next_funding_ts` |
-   | Hyperliquid `exchange_timestamp_kind = modelled` | `ts_event_modelled = True` |
 5. **Validate** with the `market-data-hygiene` skill before any analysis.
 6. **Carry the provenance** into the answer (see How to report).
 
@@ -104,13 +92,9 @@ this skill's `to_canonical.py` maps Aperiodic files you already have into those 
 - **Some columns are float32**: `volume`, `volume_notional`, `funding_rate` and the funding update
   columns. `fetch.py` and the repository's loader cast to float64; if you read Parquet yourself,
   cast before summing or differencing.
-- **OKX raw sizes are contracts.** BTC-USDT-SWAP is 0.01 BTC per contract, ETH 0.1, SOL 1 (OKX
-  instruments API, 2026-11-24). Binance and Hyperliquid sizes are already base units. Summing OKX
-  `amount` as BTC overstates volume 100x. `to_canonical.py` converts linear swaps once: it refuses
-  a file already converted and inverse (coin-margined) swaps, whose contract is a USD face value.
 - **Files are monthly before 2026-08-01 and daily after.** A monthly file is the whole month: the
   SDK trims metrics to your dates, but signed URLs from MCP or the REST API do not. Filter on `time`
-  (metrics) or `exchange_timestamp` (raw) yourself.
+  yourself.
 - **`timestamp="true"` means receipt-time bars**: built on when messages reached Aperiodic, not
   venue time. Tag them `clock = recv` and never mix them with exchange-clock bars: an event near a
   bar boundary lands in a later bar.
@@ -119,8 +103,6 @@ this skill's `to_canonical.py` maps Aperiodic files you already have into those 
   scraping another source, no price quoted, no numbers made up to fill the gap.
 - **The free slices are fixed.** Any other symbol, month, interval or clock on the preview is
   refused. Do not describe a free-slice result as if it covered "BTC" in general.
-- **Hyperliquid mark, index and funding have no exchange time**; Aperiodic models it and flags it.
-  Do not measure latency from modelled timestamps.
 
 ## How to report
 
@@ -129,7 +111,7 @@ this skill's `to_canonical.py` maps Aperiodic files you already have into those 
   perpetual-BTC-USDT:USDT on binance-futures, 5m bars, 2025-05-01 00:00 to 2025-05-31 23:55 UTC,
   exchange clock, free sample."
 - State the bar convention you used ("bars stamped by their open; values used from time + 5m").
-- Say what you converted (float32 to float64, OKX contracts to BTC) and what you could not check.
+- Say what you converted (float32 to float64) and what you could not check.
 - If a request was refused, say which part, that the plan does not cover it, and where plans are
   listed. Never quote a price; prices change and live only on the pricing page.
 - Keep the analysis vendor-neutral: the user's own data would go through the same steps.
@@ -146,4 +128,3 @@ this skill's `to_canonical.py` maps Aperiodic files you already have into those 
 
 - Aperiodic agent docs and catalog: https://aperiodic.io/llms.txt, https://aperiodic.io/catalog.json
 - Binance public data archive (klines, funding): https://data.binance.vision
-- OKX instruments (contract values): https://www.okx.com/api/v5/public/instruments?instType=SWAP

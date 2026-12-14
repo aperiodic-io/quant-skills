@@ -10,7 +10,7 @@ license: MIT
 compatibility: Python 3.11+ with numpy and pandas; the aperiodic package only for the free sample
 metadata:
   use-cases: perp-funding improve-your-backtest
-  aperiodic-datasets: funding derivative_price basis raw:funding_rate
+  aperiodic-datasets: funding derivative_price basis
   example-prompt: "What did my BTC perp short earn in funding last month, annualized?"
 ---
 
@@ -39,8 +39,8 @@ Use your own data with `--input file.parquet` (or `.csv`, or Binance's archive `
 Optionally, try Aperiodic's free no-key samples (this repository is published by Aperiodic):
 `--source aperiodic --sample btc-5m` (Binance BTC-USDT 5m, May 2025) or `--sample nvda-1h`
 (NVDA-USDT 1h, July 2026). Aperiodic's `funding_rate` is the running estimate, so rebuild
-settlements with `settled_funding.py` first; `aperiodic-data` also loads `derivative_price`,
-`basis`, and raw `funding_rate`.
+settlements with `settled_funding.py` first; `aperiodic-data` also loads `derivative_price` and
+`basis`.
 
 Venue rules (with source links and read dates) live in `references/venues.md`: read it before any
 cross-venue comparison or when caps, interest, or payment prices matter, and re-check the links

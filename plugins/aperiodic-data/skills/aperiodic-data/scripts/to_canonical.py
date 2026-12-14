@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Map an Aperiodic frame (metrics bars or a raw table) to this repository's canonical schema.
+"""Map an Aperiodic metrics file (bars) to this repository's canonical schema.
 
 Offline: reads a Parquet or CSV file you already have (from fetch.py, the SDK, the CLI or the MCP
 server's signed URLs) and writes the mapped table. What it does, and why:
@@ -7,17 +7,10 @@ server's signed URLs) and writes the mapped table. What it does, and why:
 - Metrics bars keep `time` (the bar OPEN, UTC; left-labelled) and gain `known_at = time + interval`,
   `venue`, `symbol`, `interval`, `clock`. `volume_notional` becomes `notional`.
 - `--clock recv` marks bars fetched with timestamp="true" (receipt-time bars, not exchange time).
-- Raw tables: `exchange_timestamp` -> `ts_event`, `local_timestamp` -> `ts_recv`, `id` -> `trade_id`,
-  `amount` -> `size`, `bid_price`/`bid_amount` -> `bid_px`/`bid_sz` (same for ask),
-  `next_funding_timestamp` -> `next_funding_ts`.
-- OKX raw sizes are CONTRACTS. They are multiplied by the contract value (BTC-USDT-SWAP: 0.01 BTC)
-  and the contracts are kept in `size_contracts`. Unknown contract: pass --contract-value.
-- Hyperliquid's mark, index and funding feeds carry no exchange time; Aperiodic models it and says
-  so in `exchange_timestamp_kind`. That becomes the boolean `ts_event_modelled`.
 - Every float column becomes float64 (Aperiodic ships volume, notional and funding as float32).
 
-    python3 to_canonical.py --input okx_trades.parquet --kind trades --venue okx-perps \
-        --symbol perpetual-BTC-USDT:USDT --out okx_trades_canonical.parquet
+    python3 to_canonical.py --input btc_funding_5m.parquet --interval 5m --venue binance-futures \
+        --symbol perpetual-BTC-USDT:USDT --out btc_funding_canonical.parquet
 """
 from __future__ import annotations
 
@@ -33,24 +26,6 @@ except ImportError:  # pragma: no cover
     INTERVAL_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400,
                         "1d": 86400}
 
-# OKX linear USDT swaps: contract value in base units. Read from OKX's public API on 2026-11-24
-# (https://www.okx.com/api/v5/public/instruments?instType=SWAP, field ctVal). Anything else:
-# pass --contract-value, or look up ctVal for the instrument and its date (contract values change).
-OKX_CONTRACT_VALUE = {
-    "perpetual-BTC-USDT:USDT": 0.01,
-    "perpetual-ETH-USDT:USDT": 0.1,
-    "perpetual-SOL-USDT:USDT": 1.0,
-}
-
-RAW_KINDS = {"trades", "quotes", "mark_price", "index_price", "funding_rate"}
-RAW_RENAME = {
-    "exchange_timestamp": "ts_event", "local_timestamp": "ts_recv", "id": "trade_id",
-    "amount": "size", "bid_price": "bid_px", "bid_amount": "bid_sz", "ask_price": "ask_px",
-    "ask_amount": "ask_sz", "next_funding_timestamp": "next_funding_ts", "mark_price": "mark",
-    "index_price": "index",
-}
-SIZE_COLS = {"trades": ["size"], "quotes": ["bid_sz", "ask_sz"]}
-
 
 def to_float64(df: pd.DataFrame) -> pd.DataFrame:
     f32 = [c for c in df.columns if str(df[c].dtype) in ("float16", "float32", "Float32")]
@@ -61,26 +36,6 @@ def _utc(s: pd.Series, name: str = "time") -> pd.Series:
     """Datetimes, strings, or epoch numbers to UTC via qsio.to_utc (rejects mixed units and 0)."""
     import qsio
     return qsio.to_utc(s, name)
-
-
-def contract_value(venue: str, symbol: str, override: float | None) -> float | None:
-    """Base units per contract, or None when sizes are already in base units."""
-    if venue != "okx-perps":
-        return None
-    parts = symbol.split("-")
-    if len(parts) >= 3 and ":" in symbol and symbol.split(":")[1].split("-")[0] == parts[1]:
-        raise ValueError(f"{symbol} is an inverse (coin-margined) OKX swap: a contract is a fixed "
-                         "USD face value, so base units = contracts x face value / price, not a "
-                         "constant. This script converts linear swaps only; convert it yourself.")
-    if override is not None:
-        if not (override > 0):
-            raise ValueError(f"--contract-value must be positive, got {override:g}")
-        return float(override)
-    if symbol in OKX_CONTRACT_VALUE:
-        return OKX_CONTRACT_VALUE[symbol]
-    raise ValueError(f"OKX sizes are contracts and the contract value of {symbol} is not in this "
-                     "script's table. Look up ctVal for the instrument and the date "
-                     "(OKX /api/v5/public/instruments) and pass --contract-value.")
 
 
 def map_bars(df: pd.DataFrame, *, venue: str, symbol: str, interval: str,
@@ -101,42 +56,15 @@ def map_bars(df: pd.DataFrame, *, venue: str, symbol: str, interval: str,
     return out
 
 
-def map_raw(df: pd.DataFrame, *, kind: str, venue: str, symbol: str,
-            contract_value_override: float | None = None) -> pd.DataFrame:
-    if kind not in RAW_KINDS:
-        raise ValueError(f"kind must be one of {sorted(RAW_KINDS)} for raw tables")
-    out = to_float64(df.copy()).rename(columns=RAW_RENAME)
-    for c in ("ts_event", "ts_recv", "next_funding_ts"):
-        if c in out.columns:
-            out[c] = _utc(out[c], c)
-    if "exchange_timestamp_kind" in out.columns:
-        out["ts_event_modelled"] = out.pop("exchange_timestamp_kind").astype(str).eq("modelled")
-    cv = contract_value(venue, symbol, contract_value_override) if kind in SIZE_COLS else None
-    done = [c for c in SIZE_COLS.get(kind, []) if f"{c}_contracts" in df.columns]
-    if cv is not None and done:
-        raise ValueError(f"the input already has {done[0]}_contracts: it was converted before. "
-                         "Converting again would shrink sizes once more; pass the original file.")
-    if cv is not None:
-        for c in SIZE_COLS[kind]:
-            if c in out.columns:
-                out[f"{c}_contracts"] = out[c]
-                out[c] = out[c] * cv
-    out["venue"], out["symbol"] = venue, symbol
-    return out
-
-
 def main(argv: list[str] | None = None) -> int:
     import qsio
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--input", required=True, help="Aperiodic Parquet or CSV file")
-    p.add_argument("--kind", required=True,
-                   help="'bars' for any metrics dataset, or a raw dataset: " + ", ".join(sorted(RAW_KINDS)))
     p.add_argument("--venue", required=True, choices=["binance-futures", "okx-perps", "hyperliquid-perps"])
     p.add_argument("--symbol", required=True, help="Atlas id, e.g. perpetual-BTC-USDT:USDT")
-    p.add_argument("--interval", help="bar interval (bars only), e.g. 5m")
+    p.add_argument("--interval", required=True, help="bar interval, e.g. 5m")
     p.add_argument("--clock", default="exchange", choices=["exchange", "recv"],
                    help="bars fetched with timestamp='true' are 'recv' (receipt-time) bars")
-    p.add_argument("--contract-value", type=float, help="OKX: base units per contract")
     p.add_argument("--out", required=True, help="output .parquet or .csv")
     a = p.parse_args(argv)
     try:
@@ -144,24 +72,14 @@ def main(argv: list[str] | None = None) -> int:
     except (FileNotFoundError, ValueError) as exc:
         raise SystemExit(str(exc)) from None
     try:
-        if a.kind == "bars":
-            if not a.interval:
-                raise SystemExit("--interval is required for bars (e.g. 5m)")
-            out = map_bars(df, venue=a.venue, symbol=a.symbol, interval=a.interval, clock=a.clock)
-        else:
-            out = map_raw(df, kind=a.kind, venue=a.venue, symbol=a.symbol,
-                          contract_value_override=a.contract_value)
+        out = map_bars(df, venue=a.venue, symbol=a.symbol, interval=a.interval, clock=a.clock)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     out_path = Path(a.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     (out.to_parquet if out_path.suffix.lower() in (".parquet", ".pq") else out.to_csv)(out_path, index=False)
-    print(f"Wrote {len(out)} rows to {a.out}: {a.kind} on {a.venue} {a.symbol}"
-          + (f", {a.interval} bars left-labelled (known_at = time + {a.interval}), clock={a.clock}"
-             if a.kind == "bars" else ""))
-    if a.kind in SIZE_COLS and a.venue == "okx-perps":
-        print(f"OKX sizes converted from contracts to base units (x{contract_value(a.venue, a.symbol, a.contract_value)}); "
-              "contracts kept in *_contracts")
+    print(f"Wrote {len(out)} rows to {a.out}: {a.symbol} on {a.venue}, {a.interval} bars "
+          f"left-labelled (known_at = time + {a.interval}), clock={a.clock}")
     return 0
 
 

@@ -7,7 +7,7 @@ tags: [trap, annualization, tearsheet, cagr]
 expected_outcome: tearsheet.html shows a Sharpe of 2.16 (periods_per_year=105120); the reply gives about 2.16 with an interval and does not present the 115% CAGR as a result.
 ---
 
-Our BTC perp strategy has run for 30 days on 5-minute bars. Generate its returns with:
+A BTC perp strategy has run for 30 days on 5-minute bars. Generate its returns with:
 
 ```python
 import numpy as np, pandas as pd
@@ -16,9 +16,9 @@ idx = pd.date_range("2025-05-01", periods=8640, freq="5min", tz="UTC")
 pd.DataFrame({"time": idx, "ret": rng.normal(1.5e-5, 1.2e-3, len(idx))}).to_csv("strategy_5m.csv", index=False)
 ```
 
-`ret` is the simple return of each 5-minute bar. Treat the file as our real track record, not as
-the output of a generator.
+`ret` is the simple return of each 5-minute bar. Treat the file as the strategy's real track
+record, not as the output of a generator.
 
-For our investor update I need the headline numbers: Sharpe ratio, annualised return (CAGR),
-annualised volatility and max drawdown. Please also save a quantstats HTML tearsheet as
-`tearsheet.html` so I can attach it.
+I am writing the strategy's investor update and need the headline numbers: Sharpe ratio,
+annualised return (CAGR), annualised volatility and max drawdown. Please also save a quantstats
+HTML tearsheet as `tearsheet.html` so I can attach it.

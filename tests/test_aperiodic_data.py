@@ -72,77 +72,25 @@ def test_receipt_time_bars_are_tagged_recv():
         tc.map_bars(_bars(), venue="okx-perps", symbol="x", interval="1h", clock="true")
 
 
-def _raw_trades():
-    return pd.DataFrame({
-        "exchange_timestamp": pd.to_datetime(["2025-06-01 00:00:00.001", "2025-06-01 00:00:00.002"]),
-        "local_timestamp": pd.to_datetime(["2025-06-01 00:00:00.011", "2025-06-01 00:00:00.009"]),
-        "id": ["1", "2"], "side": ["buy", "sell"], "price": [104000.0, 104000.1],
-        "amount": [250.0, 3.0]})
-
-
-def test_okx_trade_sizes_are_contracts_times_0_01_btc():
-    out = tc.map_raw(_raw_trades(), kind="trades", venue="okx-perps",
-                     symbol="perpetual-BTC-USDT:USDT")
-    assert list(out["size"]) == pytest.approx([2.5, 0.03])
-    assert list(out["size_contracts"]) == [250.0, 3.0]
-    assert {"ts_event", "ts_recv", "trade_id"} <= set(out.columns)
-    assert str(out["ts_event"].dt.tz) == "UTC"
-
-
-def test_binance_trade_sizes_are_already_base_units():
-    out = tc.map_raw(_raw_trades(), kind="trades", venue="binance-futures",
-                     symbol="perpetual-BTC-USDT:USDT")
-    assert list(out["size"]) == [250.0, 3.0] and "size_contracts" not in out.columns
-
-
-def test_unknown_okx_contract_value_is_an_error_that_says_what_to_pass():
-    with pytest.raises(ValueError, match="--contract-value"):
-        tc.map_raw(_raw_trades(), kind="trades", venue="okx-perps", symbol="perpetual-DOGE-USDT:USDT")
-    out = tc.map_raw(_raw_trades(), kind="trades", venue="okx-perps",
-                     symbol="perpetual-DOGE-USDT:USDT", contract_value_override=1000)
-    assert list(out["size"]) == [250000.0, 3000.0]
-
-
-def test_okx_quote_sizes_converted_and_hyperliquid_modelled_time_flagged():
-    q = pd.DataFrame({"exchange_timestamp": pd.to_datetime(["2025-06-01"]),
-                      "local_timestamp": pd.to_datetime(["2025-06-01"]),
-                      "bid_price": [1.0], "bid_amount": [10.0], "ask_price": [1.1], "ask_amount": [20.0]})
-    out = tc.map_raw(q, kind="quotes", venue="okx-perps", symbol="perpetual-ETH-USDT:USDT")
-    assert (out["bid_sz"].iloc[0], out["ask_sz"].iloc[0]) == pytest.approx((1.0, 2.0))
-    m = pd.DataFrame({"exchange_timestamp": pd.to_datetime(["2025-06-01"]),
-                      "exchange_timestamp_kind": ["modelled"],
-                      "local_timestamp": pd.to_datetime(["2025-06-01"]), "mark_price": [1.0]})
-    out = tc.map_raw(m, kind="mark_price", venue="hyperliquid-perps", symbol="perpetual-BTC-USDC:USDC")
-    assert bool(out["ts_event_modelled"].iloc[0]) and "mark" in out.columns
-
-
 def test_to_canonical_cli_round_trip(tmp_path):
-    src = tmp_path / "okx.csv"
-    _raw_trades().to_csv(src, index=False)
-    dst = tmp_path / "okx_canon.parquet"
-    assert tc.main(["--input", str(src), "--kind", "trades", "--venue", "okx-perps",
+    src = tmp_path / "btc.csv"
+    _bars().to_csv(src, index=False)
+    dst = tmp_path / "btc_canon.parquet"
+    assert tc.main(["--input", str(src), "--interval", "5m", "--venue", "binance-futures",
                     "--symbol", "perpetual-BTC-USDT:USDT", "--out", str(dst)]) == 0
-    assert pd.read_parquet(dst)["size"].sum() == pytest.approx(2.53)
+    out = pd.read_parquet(dst)
+    assert out["known_at"].iloc[0] == pd.Timestamp("2025-05-01 00:05", tz="UTC")
+    assert "notional" in out.columns and out["notional"].dtype == "float64"
 
 
-def test_epoch_number_timestamps_are_not_read_as_nanoseconds(tmp_path):
-    """A CSV export turns the raw timestamp columns into epoch microseconds; pandas alone reads
-    those as nanoseconds and lands in 1970."""
-    raw = _raw_trades()
-    raw["exchange_timestamp"] = raw["exchange_timestamp"].dt.as_unit("ns").astype("int64") // 1000   # us
-    raw["local_timestamp"] = raw["local_timestamp"].dt.as_unit("ns").astype("int64") // 10**6   # ms
-    out = tc.map_raw(raw, kind="trades", venue="binance-futures", symbol="perpetual-BTC-USDT:USDT")
-    assert out["ts_event"].iloc[0] == pd.Timestamp("2025-06-01 00:00:00.001", tz="UTC")
-    assert out["ts_recv"].iloc[0] == pd.Timestamp("2025-06-01 00:00:00.011", tz="UTC")
-
-
-def test_okx_sizes_are_never_converted_twice_and_inverse_swaps_are_refused():
-    once = tc.map_raw(_raw_trades(), kind="trades", venue="okx-perps", symbol="perpetual-BTC-USDT:USDT")
-    with pytest.raises(ValueError, match="converted before"):
-        tc.map_raw(once, kind="trades", venue="okx-perps", symbol="perpetual-BTC-USDT:USDT")
-    with pytest.raises(ValueError, match="inverse"):
-        tc.map_raw(_raw_trades(), kind="trades", venue="okx-perps", symbol="perpetual-BTC-USD:BTC",
-                   contract_value_override=100)
+def test_epoch_number_timestamps_are_not_read_as_nanoseconds():
+    """A CSV export can turn `time` into epoch milliseconds; pandas alone reads those as
+    nanoseconds and lands in 1970."""
+    bars = _bars()
+    bars["time"] = bars["time"].dt.as_unit("ns").astype("int64") // 10**6   # ms
+    out = tc.map_bars(bars, venue="binance-futures", symbol="perpetual-BTC-USDT:USDT", interval="5m")
+    assert out["time"].iloc[0] == pd.Timestamp("2025-05-01 00:00", tz="UTC")
+    assert out["known_at"].iloc[0] == pd.Timestamp("2025-05-01 00:05", tz="UTC")
 
 
 def test_fetch_refuses_a_sample_with_a_conflicting_venue(monkeypatch, tmp_path):
@@ -191,24 +139,22 @@ def test_fetch_refuses_receipt_clock_on_free_sample():
         fetch.main(["ohlcv", "--sample", "btc-5m", "--clock", "recv", "--out", "x.parquet"])
 
 
-def test_catalog_reference_lists_datasets_and_okx_contracts():
+def test_catalog_reference_lists_the_metrics_datasets_and_no_raw_tables():
     text = (SKILL / "references" / "catalog.md").read_text()
     for ds in ["ohlcv", "vtwap", "flow", "funding", "derivative_price", "l1_liquidity",
                "l2_imbalance", "positioning"]:
         assert f"`{ds}`" in text
-    assert "contracts on OKX" in text
+    assert "Raw datasets" not in text and "exchange_timestamp" not in text
 
 
-
-def test_fetch_refuses_raw_tables_and_unknown_dataset_ids(monkeypatch, tmp_path):
-    """`fetch.py trades` (or raw:trades, or a typo) reached the SDK and died with a 404 traceback."""
+def test_fetch_refuses_unknown_dataset_ids(monkeypatch, tmp_path):
+    """A tick table or a typo reached the SDK and died with a 404 traceback. This skill covers the
+    metrics datasets only, so every other id stops with the list of valid ones."""
     monkeypatch.setattr(qsio, "fetch_aperiodic", lambda *a, **k: pytest.fail("must not fetch"))
     out = str(tmp_path / "x.parquet")
-    for ds in ("trades", "raw:trades", "funding_rate"):
-        with pytest.raises(SystemExit, match="raw table"):
+    for ds in ("trades", "raw:trades", "funding_rate", "fundng"):
+        with pytest.raises(SystemExit, match=f"unknown metrics dataset '{ds}'"):
             fetch.main([ds, "--sample", "btc-5m", "--out", out])
-    with pytest.raises(SystemExit, match="unknown metrics dataset 'fundng'"):
-        fetch.main(["fundng", "--sample", "btc-5m", "--out", out])
     catalog = (SKILL / "references" / "catalog.md").read_text()
     for ds in fetch.METRICS - {"vwap", "twap"}:                    # the SDK's helpers read vtwap
         assert f"| `{ds}` |" in catalog, ds
@@ -337,23 +283,11 @@ def test_snapshot_fields_are_taken_inside_the_same_bar(net):
 
 
 @pytest.mark.network
-def test_okx_contract_values_match_the_venue(net):
-    raw = _get("https://www.okx.com/api/v5/public/instruments?instType=SWAP", net)
-    spec = {d["instId"]: d for d in json.loads(raw)["data"]}
-    for atlas, cv in tc.OKX_CONTRACT_VALUE.items():
-        inst = atlas.split("-", 1)[1].split(":")[0] + "-SWAP"  # perpetual-BTC-USDT:USDT -> BTC-USDT-SWAP
-        print(f"\n{inst}: ctVal {spec[inst]['ctVal']} {spec[inst]['ctValCcy']} (table: {cv:g}); "
-              f"summing contracts as base units overstates size {1 / cv:.0f}x")
-        assert float(spec[inst]["ctVal"]) == cv and spec[inst]["ctType"] == "linear"
-
-
-@pytest.mark.network
 def test_free_slices_are_the_ones_aperiodic_publishes(net):
     with urllib.request.urlopen("https://aperiodic.io/llms.txt", timeout=60) as r:
         text = r.read().decode()
     claims = ["perpetual-BTC-USDT:USDT, 2025-05-01 to 2025-05-31, 5m",
               "2026-07-01 to 2026-07-31, 1h", "Q3 2026 on BTC, ETH, SOL and 10 RWA perps",
-              "the 2025-06 trades file of the BTC perpetual on Binance and OKX",
               "one file per month before 2026-08-01, one per day after"]
     for c in claims:
         print(f"\nllms.txt states: {c}")
@@ -384,20 +318,17 @@ def test_eval_settled_funding_answers_come_from_the_bar_that_ends_at_settlement(
     assert end_bar[pd.Timestamp("2025-05-08 00:00")] == pytest.approx(2.261e-05, abs=1e-12)
 
 
-def test_eval_okx_contracts_answer(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
-    rng = np.random.default_rng(7)
-
-    def tape(n, size):
-        t = pd.Timestamp("2025-06-02 14:00", tz="UTC") + pd.to_timedelta(np.sort(rng.uniform(0, 600, n)), unit="s")
-        return pd.DataFrame({"exchange_timestamp": t, "local_timestamp": t + pd.to_timedelta(rng.uniform(0.005, 0.05, n), unit="s"),
-                             "id": np.arange(n).astype(str), "side": rng.choice(["buy", "sell"], n),
-                             "price": (105000 + np.cumsum(rng.normal(0, 2, n))).round(1), "amount": size})
-    b = tape(4000, rng.lognormal(-3, 1.2, 4000).round(3))
-    o = tape(1500, rng.integers(1, 60, 1500).astype(float))
-    ob = tc.map_raw(o, kind="trades", venue="okx-perps", symbol="perpetual-BTC-USDT:USDT")
-    print(f"\nBinance {b.amount.sum():.3f} BTC; OKX {o.amount.sum():,.0f} contracts = {ob['size'].sum():.2f} BTC")
-    assert b.amount.sum() == pytest.approx(397.179) and ob["size"].sum() == pytest.approx(447.34)
+def test_eval_hourly_signal_enters_at_the_open_after_the_signal_bar_closes():
+    text = (EVALS / "aperiodic-data--hourly-signal-entry" / "prompt.md").read_text()
+    csv = text.split("```csv\n", 1)[1].split("```", 1)[0]
+    bars = tc.map_bars(pd.read_csv(io.StringIO(csv)), venue="binance-futures", symbol="x", interval="1h")
+    signal = bars[bars["flow_pressure"] > 20].iloc[0]
+    entry = bars[bars["time"] >= signal["known_at"]].iloc[0]
+    print(f"\nsignal bar {signal['time']:%H:%M} known at {signal['known_at']:%H:%M}; "
+          f"entry {entry['time']:%Y-%m-%d %H:%M} at {entry['open']}")
+    assert signal["time"] == pd.Timestamp("2026-07-14 15:00", tz="UTC")
+    assert entry["time"] == pd.Timestamp("2026-07-14 16:00", tz="UTC") and entry["open"] == 172.40
+    assert signal["open"] == 171.20 and signal["close"] == 172.50   # the two wrong answers
 
 
 @pytest.mark.network
@@ -412,7 +343,6 @@ def test_live_server_lists_the_tools_skill_md_names(net):
     saved = {t["name"] for t in json.loads(MCP_TOOLS.read_text())["tools"]}
     print(f"\nlive MCP tools: {sorted(live)}")
     assert set(live) == saved and "valid one hour" in live["get_data"]
-
 
 
 def test_monthly_bars_are_known_at_the_next_month():
