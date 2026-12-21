@@ -53,19 +53,19 @@ agent can fetch the free sample itself (no key), or more with your own Aperiodic
 
 The agent picks the skill from its description, so ask the way you would ask a colleague.
 
-| Job | Ask your agent | Skill |
-|---|---|---|
-| Measure performance | "Give me the Sharpe, the drawdown and a tearsheet for these 5-minute returns." | [`performance-metrics`](plugins/quant-foundations/skills/performance-metrics/SKILL.md) |
-| Audit a backtest | "Audit this backtest before I trust it: fill timing, fees, funding and liquidations." | [`backtest-audit`](plugins/quant-foundations/skills/backtest-audit/SKILL.md) |
-| Catch look-ahead | "Check these features for look-ahead before I backtest them." | [`lookahead-audit`](plugins/quant-foundations/skills/lookahead-audit/SKILL.md) |
-| Control overfitting | "I tried 200 parameter sets. Is the best one's Sharpe real?" | [`overfitting-control`](plugins/quant-foundations/skills/overfitting-control/SKILL.md) |
-| Test a signal | "Does this order-flow signal predict returns, and for how many bars?" | [`signal-evaluation`](plugins/quant-foundations/skills/signal-evaluation/SKILL.md) |
-| Check the data | "Check this Parquet file before I use it: gaps, duplicates, units and timestamps." | [`market-data-hygiene`](plugins/quant-foundations/skills/market-data-hygiene/SKILL.md) |
-| Perp funding | "What did my BTC perp short earn in funding last month, annualized?" | [`funding-carry`](plugins/quant-crypto-perps/skills/funding-carry/SKILL.md) |
-| Pairs | "Are these two perps cointegrated, and what is the spread's half-life?" | [`pairs-mean-reversion`](plugins/quant-stat-arb/skills/pairs-mean-reversion/SKILL.md) |
-| Execution costs | "What did these fills cost against the arrival price, in basis points?" | [`execution-tca`](plugins/quant-execution/skills/execution-tca/SKILL.md) |
-| Sizing | "Size these three strategies to a 15% volatility target, without look-ahead." | [`portfolio-allocation`](plugins/quant-portfolio-risk/skills/portfolio-allocation/SKILL.md) |
-| Load data | "Load Aperiodic's free BTC sample and tell me what each column means." | [`aperiodic-data`](plugins/aperiodic-data/skills/aperiodic-data/SKILL.md) |
+| Ask your agent | Skill |
+|---|---|
+| "Give me the Sharpe, the drawdown and a tearsheet for these 5-minute returns." | [`performance-metrics`](plugins/quant-foundations/skills/performance-metrics/SKILL.md) |
+| "Audit this backtest before I trust it: fill timing, fees, funding and liquidations." | [`backtest-audit`](plugins/quant-foundations/skills/backtest-audit/SKILL.md) |
+| "Check these features for look-ahead before I backtest them." | [`lookahead-audit`](plugins/quant-foundations/skills/lookahead-audit/SKILL.md) |
+| "I tried 200 parameter sets. Is the best one's Sharpe real?" | [`overfitting-control`](plugins/quant-foundations/skills/overfitting-control/SKILL.md) |
+| "Does this order-flow signal predict returns, and for how many bars?" | [`signal-evaluation`](plugins/quant-foundations/skills/signal-evaluation/SKILL.md) |
+| "Check this Parquet file before I use it: gaps, duplicates, units and timestamps." | [`market-data-hygiene`](plugins/quant-foundations/skills/market-data-hygiene/SKILL.md) |
+| "What did my BTC perp short earn in funding last month, annualized?" | [`funding-carry`](plugins/quant-crypto-perps/skills/funding-carry/SKILL.md) |
+| "Are these two perps cointegrated, and what is the spread's half-life?" | [`pairs-mean-reversion`](plugins/quant-stat-arb/skills/pairs-mean-reversion/SKILL.md) |
+| "What did these fills cost against the arrival price, in basis points?" | [`execution-tca`](plugins/quant-execution/skills/execution-tca/SKILL.md) |
+| "Size these three strategies to a 15% volatility target, without look-ahead." | [`portfolio-allocation`](plugins/quant-portfolio-risk/skills/portfolio-allocation/SKILL.md) |
+| "Load Aperiodic's free BTC sample and tell me what each column means." | [`aperiodic-data`](plugins/aperiodic-data/skills/aperiodic-data/SKILL.md) |
 
 The first six come with `quant-foundations`; [the skills](#the-skills) lists which plugin brings
 the rest.
