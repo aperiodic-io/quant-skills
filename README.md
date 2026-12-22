@@ -10,28 +10,19 @@
 [![Agent Skills](https://img.shields.io/badge/Agent%20Skills-11-e8571d.svg)](https://agentskills.io)
 [![Claude Code](https://img.shields.io/badge/Claude%20Code-plugin%20marketplace-141414.svg)](#install)
 
-**Quant research skills for coding agents.** Ask a coding agent for the Sharpe ratio of 5-minute
-crypto returns and it may annualise with 252 trading days. Ask it to backtest a signal and it may
-fill each trade on the bar that produced the signal. Ask whether a signal predicts returns and it
-may report a same-bar correlation as a forecast. These 11 skills stop mistakes like these.
-
-Claude Code, Codex, Cursor, Gemini CLI and other agents load them on their own when you ask them to
-check a backtest, compute a Sharpe ratio, validate a model, evaluate a signal, work with perp
-funding or test a pair. Each one targets a mistake that costs quants money, ships scripts that give
-the exact number, and has a test that reproduces a known answer. They run offline, on your own data.
-
-The skills carry three kinds of things an agent cannot reliably bring on its own: the rules of each
-venue as they are today (funding intervals that change, which price funding is paid on), what a
-dataset's columns actually mean (a bar stamped 00:00 is only known at 00:05), and scripts that give
-the exact number every time instead of a fresh derivation.
+**Quant research skills for Claude Code, Codex and other coding agents.** Ask a quant question in
+plain words. The agent loads the skill for the job, runs a tested script on your data, and answers
+with the number and how far to trust it.
 
 <p align="center">
-  <img src="docs/media/backtest-audit.gif" width="820"
-       alt="A terminal runs audit_backtest.py --demo. It loads five Aperiodic datasets for the free BTC sample, prints Verdict: invalid (3 fail, 6 warn), a twelve-row checklist, the recomputed PnL with a net total return of -87.94%, and a cost table with a break-even of -0.15 bp per side.">
+  <img src="docs/media/ask-your-agent.gif" width="820"
+       alt="Three Claude Code sessions with the quant-skills plugins. Asked for the annualised Sharpe of the BTC perp's 5-minute returns in May 2025, the agent loads performance-metrics, runs metrics.py on the free sample and answers 3.48, with a 95% interval of -3.24 to 10.21, adding that a 252-day default would give 0.17. Asked whether net taker buying predicts the next 5-minute bar, it loads signal-evaluation and answers barely, in the opposite direction: IC -0.040 for the next bar against 0.69 within the same bar. Asked what a BTC perp short earned in funding in May 2025, it loads funding-carry, rebuilds 92 settlements, checks them against Binance's archive and answers about 5.1% annualised.">
 </p>
 
-<sub>The script behind <code>backtest-audit</code>, run on a naive backtest of the free BTC sample.
-Real output; long rows are cut at the window's edge.</sub>
+<sub>Three real Claude Code sessions, each one question in an empty folder with the plugins
+installed, on Aperiodic's free BTC sample. The answers are the agent's own words, kept to four
+lines. <a href="docs/media/make_agent_gif.py"><code>make_agent_gif.py</code></a> records and renders
+them.</sub>
 
 ## Install
 
@@ -55,16 +46,53 @@ The scripts need Python 3.11+ and the usual scientific stack (numpy, pandas, sci
 pip install -r https://raw.githubusercontent.com/aperiodic-io/quant-skills/main/requirements.txt
 ```
 
-Then ask in plain words: "Is this backtest real?", "What's the Sharpe of these 5-minute returns?",
-"Are these two cointegrated?" The agent picks the skill from its description.
-
 Optional: `/plugin install aperiodic-data@quant-skills` also connects Aperiodic's MCP server, so the
 agent can fetch the free sample itself (no key), or more with your own Aperiodic account.
 
+## What you can ask
+
+The agent picks the skill from its description, so ask the way you would ask a colleague.
+
+| Ask your agent | Skill |
+|---|---|
+| "Give me the Sharpe, the drawdown and a tearsheet for these 5-minute returns." | [`performance-metrics`](plugins/quant-foundations/skills/performance-metrics/SKILL.md) |
+| "Audit this backtest before I trust it: fill timing, fees, funding and liquidations." | [`backtest-audit`](plugins/quant-foundations/skills/backtest-audit/SKILL.md) |
+| "Check these features for look-ahead before I backtest them." | [`lookahead-audit`](plugins/quant-foundations/skills/lookahead-audit/SKILL.md) |
+| "I tried 200 parameter sets. Is the best one's Sharpe real?" | [`overfitting-control`](plugins/quant-foundations/skills/overfitting-control/SKILL.md) |
+| "Does this order-flow signal predict returns, and for how many bars?" | [`signal-evaluation`](plugins/quant-foundations/skills/signal-evaluation/SKILL.md) |
+| "Check this Parquet file before I use it: gaps, duplicates, units and timestamps." | [`market-data-hygiene`](plugins/quant-foundations/skills/market-data-hygiene/SKILL.md) |
+| "What did my BTC perp short earn in funding last month, annualized?" | [`funding-carry`](plugins/quant-crypto-perps/skills/funding-carry/SKILL.md) |
+| "Are these two perps cointegrated, and what is the spread's half-life?" | [`pairs-mean-reversion`](plugins/quant-stat-arb/skills/pairs-mean-reversion/SKILL.md) |
+| "What did these fills cost against the arrival price, in basis points?" | [`execution-tca`](plugins/quant-execution/skills/execution-tca/SKILL.md) |
+| "Size these three strategies to a 15% volatility target, without look-ahead." | [`portfolio-allocation`](plugins/quant-portfolio-risk/skills/portfolio-allocation/SKILL.md) |
+| "Load Aperiodic's free BTC sample and tell me what each column means." | [`aperiodic-data`](plugins/aperiodic-data/skills/aperiodic-data/SKILL.md) |
+
+The first six come with `quant-foundations`; [the skills](#the-skills) lists which plugin brings
+the rest.
+
+## What the skills add
+
+A coding agent writes quant code quickly, and it gets the method wrong in quiet ways. Left alone,
+it may annualise 5-minute crypto returns with 252 trading days, or fill a backtest on the bar that
+produced the signal. In the first session above, the 252-day default would have given a Sharpe of
+0.17 instead of 3.48. Each skill brings what an agent cannot reliably bring on its own:
+
+- **The method, as a script that gives the same number every time.** Its math reproduces the
+  paper it implements: the deflated Sharpe ratio of Bailey and López de Prado's own example comes
+  out at 0.9004, as in the paper.
+- **The rules of each venue as they are today**: funding intervals that change, which price
+  funding is paid on.
+- **What a dataset's columns mean**: a 5-minute bar stamped 00:00 is only known at 00:05.
+
+Each one ships its scripts, a test that reproduces a known answer, and eval cases that measure the
+agent with and without it ([how we know they work](#how-we-know-they-work)). They run offline, on
+your own data.
+
 ### Try one without an agent
 
-Every skill's scripts run on their own. This is the run in the GIF above: it fetches the free BTC
-sample (no key, no signup) and audits a naive backtest of it.
+Every skill's scripts run on their own. This one fetches the free BTC sample (no key, no signup)
+and audits a naive backtest of it: the trades only made money because each one was filled on the
+bar that produced its signal.
 
 ```bash
 git clone https://github.com/aperiodic-io/quant-skills && cd quant-skills
@@ -78,36 +106,12 @@ pip install -r requirements.txt
 python3 plugins/quant-foundations/skills/backtest-audit/scripts/audit_backtest.py --demo
 ```
 
-## Two mistakes they catch
+<p align="center">
+  <img src="docs/media/backtest-audit.gif" width="820"
+       alt="A terminal runs audit_backtest.py --demo. It loads five Aperiodic datasets for the free BTC sample, prints Verdict: invalid (3 fail, 6 warn), a twelve-row checklist, the recomputed PnL with a net total return of -87.94%, and a cost table with a break-even of -0.15 bp per side.">
+</p>
 
-Each picture is drawn from the free sample by the skill's own code, and the scripts in
-[`docs/media`](docs/media) rebuild them.
-
-**[`backtest-audit`](plugins/quant-foundations/skills/backtest-audit/SKILL.md): a backtest that
-trades on information it did not have yet.**
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/media/backtest-equity-dark.png">
-  <img src="docs/media/backtest-equity-light.png" width="800" alt="Equity curves for May 2025 on a log scale, starting at 100 thousand dollars. The naive backtest rises to about 1.5 million, +1,441%. The same trades filled at the next bar's open, with funding, end at -6%, and with fees and the spread at -88%.">
-</picture>
-
-The strategy goes long for one bar after a bar with net taker buying. The backtest books each
-trade at the return of the bar its signal came from, and shows +1,441% in May 2025. The audit
-fills the same trades at the next bar's open and books the funding they paid: they lose 6%, and
-88% once a 5 bp fee and the spread are added. The whole edge was the timing; with it gone, nothing
-is left to pay for 4,098 fills.
-
-**[`performance-metrics`](plugins/quant-foundations/skills/performance-metrics/SKILL.md): 252
-trading days on a market that never closes.**
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/media/sharpe-annualisation-dark.png">
-  <img src="docs/media/sharpe-annualisation-light.png" width="800" alt="Two bars for the Sharpe ratio of the same five-minute BTC returns: 0.17 annualised with 252 periods a year, 3.48 with 105,120. A whisker shows the 95% interval of the second, from -3.24 to 10.21.">
-</picture>
-
-The same month of five-minute BTC returns has a Sharpe of 0.17 with 252 periods a year and 3.48
-with the 105,120 five-minute bars of a 365-day year. The 95% interval of the right one runs from
--3.24 to 10.21: one month cannot tell it from zero.
+<sub>Real output of that command; long rows are cut at the window's edge.</sub>
 
 ## The skills
 
